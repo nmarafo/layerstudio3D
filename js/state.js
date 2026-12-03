@@ -152,6 +152,7 @@ const state = {
   unfitBoardsCount: 0,         // Tableros cuyas dimensiones superan el soporte mayor
   activeCarrierIndex: 0,
   assemblyGuideTab: 'all',     // 'all' | 'cutting' | 'assembly'
+  puzzleGuideOrderMode: 'structural', // 'structural' (Núcleo autoestable -> Armazón -> 3.er eje Z -> Flotantes) | 'sequential' (Eje a eje A -> B -> C)
   guideShowIllustrations: true,// true = muestra diagramas vectoriales automáticos en la guía de montaje
   assembledSlicesDone: {},     // Registro de pasos marcados como montados { [sliceIndex]: boolean }
   // Configuración de Recortables Escolares (Tijeras + Pestañas para Pegamento Escolar)

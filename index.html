@@ -41,13 +41,13 @@
   <link rel="stylesheet" href="css/styles.css?v=3.0.23" />
 
   <!-- Módulos de la aplicación (cargados en orden de dependencia con defer y cache-busting) -->
-  <script src="js/state.js?v=3.0.23" defer></script>
+  <script src="js/state.js?v=3.0.25" defer></script>
   <script src="js/viewer3d.js?v=3.0.23" defer></script>
   <script src="js/slicer.js?v=3.0.23" defer></script>
   <script src="js/nesting.js?v=3.0.23" defer></script>
-  <script src="js/modals-guide.js?v=3.0.23" defer></script>
+  <script src="js/modals-guide.js?v=3.0.25" defer></script>
   <script src="js/viewer2d.js?v=3.0.23" defer></script>
-  <script src="js/exporters.js?v=3.0.23" defer></script>
+  <script src="js/exporters.js?v=3.0.25" defer></script>
   <script src="js/vectorizer2d.js?v=3.0.23" defer></script>
   <script src="js/papercraft.js?v=3.0.23" defer></script>
 </head>
@@ -1689,6 +1689,14 @@
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-2 text-[11px]">
+          <div id="puzzleGuideOrderControl" class="hidden items-center gap-1 bg-slate-950/80 border border-slate-700/80 rounded-full p-0.5">
+            <button type="button" onclick="setPuzzleGuideOrderMode('structural')" id="btnGuideOrder_structural" class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold transition" title="Arma primero el núcleo autoestable (cruz central), completa el armazón portante del centro hacia fuera, añade las plantas Z y deja las costillas flotantes para el final">
+              🏗️ Núcleo primero
+            </button>
+            <button type="button" onclick="setPuzzleGuideOrderMode('sequential')" id="btnGuideOrder_sequential" class="px-2 py-0.5 rounded-full text-slate-400 hover:text-white font-medium transition" title="Recorre las costillas secuencialmente eje a eje (Serie A → Serie B → Serie C)">
+              📐 Eje a eje
+            </button>
+          </div>
           <button onclick="toggleGuideIllustrations()" id="btnToggleGuideIllustrations" class="px-2.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold transition">
             📐 Planos Vectoriales: ON
           </button>

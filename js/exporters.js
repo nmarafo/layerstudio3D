@@ -2029,66 +2029,157 @@ async function executeZipExport() {
 // =========================================================================
 // IMPORTAR / EXPORTAR PROYECTO (.LASCA / .JSON) E INTEGRACIÓN OKF
 // =========================================================================
-// Compacta baseVertices para archivos .lasca cuando la malla original supera maxTriangles (ej. STLs de >1M triángulos)
-function compactBaseVerticesForLasca(baseVertices, maxTriangles = 36000) {
-  if (!baseVertices || !baseVertices.length) return [];
+function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunk = 32768;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decimateBaseVertices3DClustering(baseVertices, maxTriangles) {
   const totalTris = Math.floor(baseVertices.length / 9);
-  if (totalTris <= maxTriangles) {
-    const out = new Array(baseVertices.length);
-    for (let i = 0; i < baseVertices.length; i++) {
-      out[i] = Math.round(baseVertices[i] * 10000) / 10000;
+  if (totalTris <= maxTriangles) return baseVertices;
+
+  const targetVerts = Math.max(2000, Math.floor(maxTriangles * 0.52));
+  const gridN = Math.max(32, Math.min(220, Math.round(Math.cbrt(targetVerts * 6))));
+  const invStep = gridN - 1;
+  const clusterMap = new Map();
+  const sumX = [];
+  const sumY = [];
+  const sumZ = [];
+  const counts = [];
+  const vertCluster = new Int32Array(Math.floor(baseVertices.length / 3));
+
+  for (let vi = 0, p = 0; p < baseVertices.length; vi++, p += 3) {
+    const x = baseVertices[p];
+    const y = baseVertices[p + 1];
+    const z = baseVertices[p + 2];
+    const cx = Math.max(0, Math.min(gridN - 1, Math.round((x + 0.5) * invStep)));
+    const cy = Math.max(0, Math.min(gridN - 1, Math.round((y + 0.5) * invStep)));
+    const cz = Math.max(0, Math.min(gridN - 1, Math.round((z + 0.5) * invStep)));
+    const key = cx * 65536 + cy * 256 + cz;
+    let cid = clusterMap.get(key);
+    if (cid === undefined) {
+      cid = sumX.length;
+      clusterMap.set(key, cid);
+      sumX.push(0);
+      sumY.push(0);
+      sumZ.push(0);
+      counts.push(0);
     }
-    return out;
-  }
-
-  // Reconstrucción 2.5D sólida estanca en rejilla 96 x 128 desde la envolvente superior z_max(x, y) hasta z_min (-0.5)
-  const nx = 96;
-  const ny = 128;
-  const zGrid = new Float32Array(nx * ny).fill(-0.5);
-  const dx = 1.0 / (nx - 1);
-  const dy = 1.0 / (ny - 1);
-
-  for (let i = 0; i < baseVertices.length; i += 3) {
-    const x = baseVertices[i];
-    const y = baseVertices[i + 1];
-    const z = baseVertices[i + 2];
-    const ix = Math.max(0, Math.min(nx - 1, Math.round((x + 0.5) / dx)));
-    const iy = Math.max(0, Math.min(ny - 1, Math.round((y + 0.5) / dy)));
-    const idx = iy * nx + ix;
-    if (z > zGrid[idx]) zGrid[idx] = z;
-  }
-
-  const padW = nx + 2;
-  const padH = ny + 2;
-  const zPad = new Float32Array(padW * padH).fill(-0.5);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      zPad[(j + 1) * padW + (i + 1)] = zGrid[j * nx + i];
-    }
+    sumX[cid] += x;
+    sumY[cid] += y;
+    sumZ[cid] += z;
+    counts[cid] += 1;
+    vertCluster[vi] = cid;
   }
 
   const out = [];
-  const r4 = (v) => Math.round(v * 10000) / 10000;
-  const baseZ = -0.5;
+  for (let t = 0; t < totalTris; t++) {
+    const c0 = vertCluster[t * 3];
+    const c1 = vertCluster[t * 3 + 1];
+    const c2 = vertCluster[t * 3 + 2];
+    if (c0 === c1 || c1 === c2 || c0 === c2) continue;
+    out.push(
+      sumX[c0] / counts[c0], sumY[c0] / counts[c0], sumZ[c0] / counts[c0],
+      sumX[c1] / counts[c1], sumY[c1] / counts[c1], sumZ[c1] / counts[c1],
+      sumX[c2] / counts[c2], sumY[c2] / counts[c2], sumZ[c2] / counts[c2]
+    );
+  }
+  return new Float32Array(out);
+}
 
-  for (let j = 0; j < padH - 1; j++) {
-    const y0 = r4(-0.5 + (j - 1) * dy);
-    const y1 = r4(-0.5 + j * dy);
-    for (let i = 0; i < padW - 1; i++) {
-      const z00 = r4(zPad[j * padW + i]);
-      const z10 = r4(zPad[j * padW + (i + 1)]);
-      const z01 = r4(zPad[(j + 1) * padW + i]);
-      const z11 = r4(zPad[(j + 1) * padW + (i + 1)]);
-      if (Math.max(z00, z10, z01, z11) <= baseZ + 0.005) continue;
-      const x0 = r4(-0.5 + (i - 1) * dx);
-      const x1 = r4(-0.5 + i * dx);
-      out.push(
-        x0, y0, z00, x1, y0, z10, x1, y1, z11,
-        x0, y0, z00, x1, y1, z11, x0, y1, z01,
-        x0, y0, baseZ, x1, y1, baseZ, x1, y0, baseZ,
-        x0, y0, baseZ, x0, y1, baseZ, x1, y1, baseZ
-      );
+function encodeBaseMeshBinaryForLasca(baseVertices, maxTriangles = 450000) {
+  if (!baseVertices || baseVertices.length < 9) return null;
+  let src = baseVertices;
+  if (Math.floor(src.length / 9) > maxTriangles) {
+    src = decimateBaseVertices3DClustering(src, maxTriangles);
+  }
+
+  const totalVerts = Math.floor(src.length / 3);
+  const totalTris = Math.floor(src.length / 9);
+  const vertMap = new Map();
+  const uniqueQ = [];
+  const rawIndices = [];
+
+  for (let t = 0; t < totalTris; t++) {
+    const triIdx = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      const base = (t * 3 + k) * 3;
+      if (base + 2 >= totalVerts * 3) break;
+      const qx = Math.max(0, Math.min(65535, Math.round((src[base] + 0.5) * 65535)));
+      const qy = Math.max(0, Math.min(65535, Math.round((src[base + 1] + 0.5) * 65535)));
+      const qz = Math.max(0, Math.min(65535, Math.round((src[base + 2] + 0.5) * 65535)));
+      const key = qx * 4294967296 + qy * 65536 + qz;
+      let vid = vertMap.get(key);
+      if (vid === undefined) {
+        vid = uniqueQ.length / 3;
+        vertMap.set(key, vid);
+        uniqueQ.push(qx, qy, qz);
+      }
+      triIdx[k] = vid;
     }
+    if (triIdx[0] === triIdx[1] || triIdx[1] === triIdx[2] || triIdx[0] === triIdx[2]) continue;
+    rawIndices.push(triIdx[0], triIdx[1], triIdx[2]);
+  }
+
+  const vertexCount = uniqueQ.length / 3;
+  const triangleCount = rawIndices.length / 3;
+  const posArr = new Uint16Array(uniqueQ);
+  const useU32 = vertexCount > 65535;
+  const idxArr = useU32 ? new Uint32Array(rawIndices) : new Uint16Array(rawIndices);
+
+  return {
+    format: useU32 ? 'indexed_u16_pos_u32_idx' : 'indexed_u16_pos_u16_idx',
+    indexType: useU32 ? 'u32' : 'u16',
+    vertexCount,
+    triangleCount,
+    posB64: uint8ToBase64(new Uint8Array(posArr.buffer)),
+    idxB64: uint8ToBase64(new Uint8Array(idxArr.buffer))
+  };
+}
+
+function decodeBaseMeshBinaryFromLasca(bin) {
+  if (!bin || !bin.posB64 || !bin.idxB64) return null;
+  const posBytes = base64ToUint8(bin.posB64);
+  const idxBytes = base64ToUint8(bin.idxB64);
+  const posU16 = new Uint16Array(posBytes.buffer, posBytes.byteOffset, Math.floor(posBytes.byteLength / 2));
+  const useU16Idx = bin.indexType === 'u16' || (bin.format && bin.format.indexOf('u16_idx') !== -1);
+  const idxArr = useU16Idx
+    ? new Uint16Array(idxBytes.buffer, idxBytes.byteOffset, Math.floor(idxBytes.byteLength / 2))
+    : new Uint32Array(idxBytes.buffer, idxBytes.byteOffset, Math.floor(idxBytes.byteLength / 4));
+
+  const out = new Float32Array(idxArr.length * 3);
+  const inv = 1.0 / 65535.0;
+  for (let i = 0; i < idxArr.length; i++) {
+    const vBase = idxArr[i] * 3;
+    const oBase = i * 3;
+    out[oBase] = posU16[vBase] * inv - 0.5;
+    out[oBase + 1] = posU16[vBase + 1] * inv - 0.5;
+    out[oBase + 2] = posU16[vBase + 2] * inv - 0.5;
+  }
+  return out;
+}
+
+// Compacta baseVertices en JSON directo para mallas pequeñas (<= maxTriangles)
+function compactBaseVerticesForLasca(baseVertices, maxTriangles = 36000) {
+  if (!baseVertices || !baseVertices.length) return [];
+  const totalTris = Math.floor(baseVertices.length / 9);
+  if (totalTris > maxTriangles) return [];
+  const out = new Array(baseVertices.length);
+  for (let i = 0; i < baseVertices.length; i++) {
+    out[i] = Math.round(baseVertices[i] * 10000) / 10000;
   }
   return out;
 }
@@ -2123,6 +2214,8 @@ function serializeSliceImageEngravingsForLasca(engravingsMap) {
 }
 
 function exportProjectFile() {
+  const totalTris = state.baseVertices ? Math.floor(state.baseVertices.length / 9) : 0;
+  const useBinaryMesh = totalTris > 36000;
   const payload = {
     okfVersion: '1.3.0',
     version: '3.0.15',
@@ -2157,6 +2250,12 @@ function exportProjectFile() {
     puzzleHideSeriesB: state.puzzleHideSeriesB,
     puzzleHideSeriesC: Boolean(state.puzzleHideSeriesC),
     puzzleHiddenRibs: state.puzzleHiddenRibs,
+    puzzleEngraveEndRibs: Boolean(state.puzzleEngraveEndRibs),
+    puzzleEngraveEndRibsAxes: state.puzzleEngraveEndRibsAxes || 'both',
+    puzzleEngraveEndRibsPreset: state.puzzleEngraveEndRibsPreset || 'drawing',
+    puzzleEngraveEndRibsScalePct: state.puzzleEngraveEndRibsScalePct || 75,
+    puzzleEngraveEndRibsMirrorLast: state.puzzleEngraveEndRibsMirrorLast !== false,
+    puzzleGuideOrderMode: state.puzzleGuideOrderMode || 'structural',
     sliceImageEngravings: serializeSliceImageEngravingsForLasca(state.sliceImageEngravings),
     splitModelEnabled: state.splitModelEnabled,
     splitMode: state.splitMode,
@@ -2167,6 +2266,10 @@ function exportProjectFile() {
     splitJointType: state.splitJointType,
     splitJointDepthMM: state.splitJointDepthMM,
     splitStaggerLayers: state.splitStaggerLayers,
+    splitExplodeFactor: state.splitExplodeFactor || 0,
+    showGhost: Boolean(state.showGhost),
+    isolateCurrent: Boolean(state.isolateCurrent),
+    explodeFactor: state.explodeFactor || 0,
     axis: state.axis,
     mode: state.mode,
     sliceCount: state.sliceCount,
@@ -2224,7 +2327,8 @@ function exportProjectFile() {
     tabShowMarkers: state.tabShowMarkers,
     dimsMM: state.dimsMM,
     selectedIndices: state.slices.filter((s) => s.selected).map((s) => s.index),
-    baseVertices: compactBaseVerticesForLasca(state.baseVertices)
+    baseVertices: useBinaryMesh ? [] : compactBaseVerticesForLasca(state.baseVertices, 36000),
+    baseMeshBinary: useBinaryMesh ? encodeBaseMeshBinaryForLasca(state.baseVertices, 450000) : null
   };
   const blob = new Blob([JSON.stringify(payload)], { type: 'application/json;charset=utf-8' });
   triggerBrowserDownload(blob, state.modelName + '.lasca');
@@ -2233,9 +2337,20 @@ function exportProjectFile() {
 function applyOkfProjectConfig(data) {
   if (!data || typeof data !== 'object') return false;
 
-  // Permitir recetas OKF ligeras basadas en presetModel ('torus' | 'vase' | 'gear' | 'crystal')
-  // o recetas que incluyen la malla completa en baseVertices
-  if (Array.isArray(data.baseVertices) && data.baseVertices.length >= 9 && data.dimsMM) {
+  // Permitir mallas binarias indexadas sin pérdida, arrays baseVertices o recetas ligeras por presetModel
+  if (data.baseMeshBinary && data.baseMeshBinary.posB64 && data.baseMeshBinary.idxB64) {
+    const decoded = decodeBaseMeshBinaryFromLasca(data.baseMeshBinary);
+    if (decoded && decoded.length >= 9) {
+      state.baseVertices = decoded;
+    }
+    if (data.dimsMM && typeof data.dimsMM === 'object') {
+      state.dimsMM = {
+        x: Number(data.dimsMM.x) || 100,
+        y: Number(data.dimsMM.y) || 100,
+        z: Number(data.dimsMM.z) || 100
+      };
+    }
+  } else if (Array.isArray(data.baseVertices) && data.baseVertices.length >= 9 && data.dimsMM) {
     state.baseVertices = new Float32Array(data.baseVertices);
     state.dimsMM = {
       x: Number(data.dimsMM.x) || 100,
@@ -2350,6 +2465,9 @@ function applyOkfProjectConfig(data) {
   }
   if (typeof data.puzzleEngraveEndRibsMirrorLast === 'boolean') {
     state.puzzleEngraveEndRibsMirrorLast = data.puzzleEngraveEndRibsMirrorLast;
+  }
+  if (data.puzzleGuideOrderMode === 'structural' || data.puzzleGuideOrderMode === 'sequential') {
+    state.puzzleGuideOrderMode = data.puzzleGuideOrderMode;
   }
   if (data.sliceImageEngravings && typeof data.sliceImageEngravings === 'object') {
     if (!state.sliceImageEngravings) state.sliceImageEngravings = {};
@@ -2492,15 +2610,71 @@ function applyOkfProjectConfig(data) {
   if (typeof syncCarrierInputsUI === 'function') syncCarrierInputsUI();
   if (typeof syncCarrierUIState === 'function') syncCarrierUIState();
 
+  if (typeof data.showGhost === 'boolean') {
+    state.showGhost = data.showGhost;
+    const gEl = document.getElementById('showGhostCheck');
+    if (gEl) gEl.checked = data.showGhost;
+  }
+  if (typeof data.isolateCurrent === 'boolean') {
+    state.isolateCurrent = data.isolateCurrent;
+    const iEl = document.getElementById('isolateSliceCheck');
+    if (iEl) iEl.checked = data.isolateCurrent;
+  }
+  if (typeof data.explodeFactor === 'number') {
+    state.explodeFactor = data.explodeFactor;
+    const exEl = document.getElementById('explodeSlider');
+    if (exEl) exEl.value = data.explodeFactor;
+    const exLbl = document.getElementById('explodeValLabel');
+    if (exLbl) exLbl.textContent = data.explodeFactor + '%';
+  }
+  if (typeof data.splitExplodeFactor === 'number') {
+    state.splitExplodeFactor = data.splitExplodeFactor;
+    const sExEl = document.getElementById('splitExplodeSlider');
+    if (sExEl) sExEl.value = data.splitExplodeFactor;
+    const sExLbl = document.getElementById('splitExplodeValLabel');
+    if (sExLbl) sExLbl.textContent = data.splitExplodeFactor + '%';
+  }
+
   const rodCountEl = document.getElementById('rodCountSelect');
   if (rodCountEl) rodCountEl.value = String(state.rodCount);
   const rodDiamEl = document.getElementById('rodDiameterInput');
   if (rodDiamEl) rodDiamEl.value = state.rodDiameter;
+  if (typeof syncBoardInputsUI === 'function') syncBoardInputsUI();
+  if (typeof syncSplitModelUI === 'function') syncSplitModelUI();
+  if (typeof syncConstructionModeUI === 'function') syncConstructionModeUI();
+  if (typeof updateFilteredIslandsUI === 'function') updateFilteredIslandsUI();
   if (typeof setDisplayUnit === 'function') setDisplayUnit(data.unit || state.unit || 'mm');
   if (typeof syncDimensionInputsUI === 'function' && state.dimsMM) syncDimensionInputsUI();
+
+  // Sincronizar botones DOM de axis/mode sin disparar reconstrucciones redundantes
+  ['x', 'y', 'z'].forEach((k) => {
+    const btn = document.getElementById('axisBtn_' + k);
+    if (!btn) return;
+    if (k === state.axis) {
+      btn.className = 'py-1.5 rounded-lg border border-sky-500 bg-sky-500/20 text-xs font-bold text-sky-300 transition';
+    } else {
+      const col = k === 'x' ? 'text-rose-400' : (k === 'y' ? 'text-emerald-400' : 'text-sky-400');
+      btn.className = 'py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs font-bold ' + col + ' hover:bg-slate-800 transition';
+    }
+  });
+  const countBox = document.getElementById('countControlBox');
+  const thickBox = document.getElementById('thicknessControlBox');
+  if (countBox) countBox.classList.toggle('hidden', state.mode !== 'count');
+  if (thickBox) thickBox.classList.toggle('hidden', state.mode !== 'thickness');
+  const mCountBtn = document.getElementById('modeBtn_count');
+  const mThickBtn = document.getElementById('modeBtn_thickness');
+  if (mCountBtn) {
+    mCountBtn.className = state.mode === 'count'
+      ? 'py-1 rounded-md border border-sky-500 bg-sky-500/20 text-[11px] font-semibold text-sky-300'
+      : 'py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-400';
+  }
+  if (mThickBtn) {
+    mThickBtn.className = state.mode === 'thickness'
+      ? 'py-1 rounded-md border border-sky-500 bg-sky-500/20 text-[11px] font-semibold text-sky-300'
+      : 'py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-400';
+  }
+
   if (state.baseVertices && state.baseVertices.length >= 9) {
-    if (typeof setSliceAxis === 'function') setSliceAxis(state.axis);
-    if (typeof setSliceMode === 'function') setSliceMode(state.mode);
     if (typeof rebuildGhostAndSlices === 'function') rebuildGhostAndSlices();
   } else if (state.slices && state.slices.length > 0 && typeof applyIslandFilterToExistingSlices === 'function') {
     applyIslandFilterToExistingSlices();

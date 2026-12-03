@@ -263,6 +263,7 @@ const state = {
   unfitBoardsCount: 0,         // Tableros cuyas dimensiones superan el soporte mayor
   activeCarrierIndex: 0,
   assemblyGuideTab: 'all',     // 'all' | 'cutting' | 'assembly'
+  puzzleGuideOrderMode: 'structural', // 'structural' (Núcleo autoestable -> Armazón -> 3.er eje Z -> Flotantes) | 'sequential' (Eje a eje A -> B -> C)
   guideShowIllustrations: true,// true = muestra diagramas vectoriales automáticos en la guía de montaje
   assembledSlicesDone: {},     // Registro de pasos marcados como montados { [sliceIndex]: boolean }
   // Configuración de Recortables Escolares (Tijeras + Pestañas para Pegamento Escolar)
@@ -9011,7 +9012,7 @@ function generateBoardIllustrationSVG(board, opts) {
     let fillCol, fillOp, strokeOuter, strokeHole, strokeW;
     if (highlightSliceIdx === null) {
       if (isPuzzle && isl.puzzleSeries) {
-        fillCol = isl.puzzleSeries === 'A' ? '#0ea5e9' : '#f59e0b';
+        fillCol = isl.puzzleSeries === 'C' ? '#10b981' : (isl.puzzleSeries === 'B' ? '#f59e0b' : '#0ea5e9');
       } else {
         const ratio = sIdx / Math.max(1, totalSlicesCount - 1);
         const hue = Math.round(160 + ratio * 55); // De verde esmeralda (#1) a azul cielo/índigo (#N)
@@ -9176,8 +9177,12 @@ function generateStepAlignmentIllustrationSVG(slice, stepIdx, activeSlices, opts
   const frameStroke = isLight ? '#cbd5e1' : '#1e293b';
   const prevFill = isLight ? '#94a3b8' : '#64748b';
   const prevStroke = isLight ? '#64748b' : '#94a3b8';
-  const currFill = (isPuzzle && slice.puzzleSeries === 'B')
-    ? (isLight ? '#f59e0b' : '#fbbf24')
+  const currFill = isPuzzle
+    ? (slice.puzzleSeries === 'C'
+        ? (isLight ? '#10b981' : '#34d399')
+        : (slice.puzzleSeries === 'B'
+            ? (isLight ? '#f59e0b' : '#fbbf24')
+            : (isLight ? '#0ea5e9' : '#38bdf8')))
     : (isLight ? '#0ea5e9' : '#38bdf8');
   const currOuterStroke = isLight ? '#dc2626' : '#f87171';
   const currHoleStroke = isLight ? '#2563eb' : '#60a5fa';
@@ -9246,15 +9251,20 @@ function generateStepAlignmentIllustrationSVG(slice, stepIdx, activeSlices, opts
     );
   });
 
-  // 2b. En modo Puzzle 3D: ejes de inserción y etiquetas de cada ranura de encaje (↳Y1, ↳X1...)
-  if (isPuzzle && slice.puzzleSlots && slice.puzzleSlots.length > 0) {
+  // 2b. En modo Puzzle 3D: ejes de inserción y etiquetas de cada ranura de encaje (✓↳Y1 si ya está montada, ↳Y2 si es futura)
+  const mountedIdxSet = isPuzzle ? new Set(activeSlices.slice(0, stepIdx).map((s) => s.index)) : null;
+  const activeAlignSlots = isPuzzle ? (slice.puzzleSlots || slice.slots || []).filter((sl) => sl && !sl.skippedForAntiShear) : [];
+  if (isPuzzle && activeAlignSlots.length > 0) {
     const slotFontSz = Math.max(5.5, Math.min(docW, docH) * 0.038).toFixed(1);
-    const slotCol = isLight ? '#d97706' : '#fbbf24';
-    slice.puzzleSlots.forEach((sl) => {
+    const mountedSlotCol = isLight ? '#059669' : '#34d399';
+    const pendingSlotCol = isLight ? '#d97706' : '#fbbf24';
+    activeAlignSlots.forEach((sl) => {
       const mx = typeof sl.mx === 'number' ? sl.mx : sl.x;
       const my = typeof sl.my === 'number' ? sl.my : sl.yEnd;
       const bx = typeof sl.bx === 'number' ? sl.bx : sl.x;
       const by = typeof sl.by === 'number' ? sl.by : sl.yStart;
+      const isTargetMounted = mountedIdxSet && typeof sl.targetSliceIndex === 'number' && mountedIdxSet.has(sl.targetSliceIndex);
+      const slotCol = isTargetMounted ? mountedSlotCol : pendingSlotCol;
       svg.push(
         '<line x1="' + toX(bx) + '" y1="' + toY(by) + '" x2="' + toX(mx) + '" y2="' + toY(my) + '" ' +
         'stroke="' + slotCol + '" stroke-width="1.2" stroke-dasharray="2.5,1.5" vector-effect="non-scaling-stroke" />'
@@ -9262,10 +9272,11 @@ function generateStepAlignmentIllustrationSVG(slice, stepIdx, activeSlices, opts
       const offDist = Math.max(3.0, Math.min(docW, docH) * 0.032) * (sl.openPositive ? 1 : -1);
       const lx = sl.uAxis === 'y' ? (mx + offDist) : mx;
       const ly = sl.uAxis === 'y' ? my : (my + offDist);
+      const slotTag = (isTargetMounted ? '✓↳' : '↳') + escapeGuideXml(sl.targetCode);
       svg.push(
         '<text x="' + toX(lx) + '" y="' + toY(ly) + '" text-anchor="middle" dominant-baseline="central" ' +
         'font-family="monospace, sans-serif" font-weight="bold" font-size="' + slotFontSz + '" fill="' + slotCol + '">' +
-        '↳' + escapeGuideXml(sl.targetCode) + '</text>'
+        slotTag + '</text>'
       );
     });
   }
@@ -9351,9 +9362,19 @@ function generateStepAlignmentIllustrationSVG(slice, stepIdx, activeSlices, opts
   );
 
   if (isPuzzle) {
-    const slotDirNote = slice.puzzleSeries === 'A'
-      ? ('Serie A ⊔ (Base) · ' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + ' ranura(s) abiertas ARRIBA')
-      : ('Serie B ⊓ (Cruce) · ' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + ' ranura(s) abiertas ABAJO');
+    const activeSlotsCount = activeAlignSlots.length;
+    const dirSummary = typeof summarizeSliceSlotDirections === 'function'
+      ? summarizeSliceSlotDirections(slice, activeAlignSlots)
+      : (slice.puzzleSeries === 'A' ? 'ARRIBA (+Z ⊔)' : 'ABAJO (-Z ⊓)');
+    let seriesPrefix = 'Serie A (Base)';
+    if (slice.puzzleSeries === 'C') {
+      seriesPrefix = 'Serie C ⊞ (Planta Z)';
+    } else if (slice.puzzleSeries === 'B') {
+      seriesPrefix = 'Serie B (Cruce)';
+    }
+    const slotDirNote = slice.isPuzzleSolidCap
+      ? (seriesPrefix + ' · Tapa sólida de cierre (sin ranuras)')
+      : (seriesPrefix + (slice.isFloatingAboveFloor ? ' [Autosustentante]' : '') + ' · ' + activeSlotsCount + ' ranura(s): ' + dirSummary);
     svg.push(
       '<text x="' + padX.toFixed(2) + '" y="' + (padY + docH + padY * 0.55).toFixed(2) + '" text-anchor="start" dominant-baseline="central" ' +
       'font-family="monospace, sans-serif" font-size="' + titleSz + '" fill="' + subTextColor + '">' +
@@ -9381,7 +9402,7 @@ function generateStepStackElevationSVG(slice, stepIdx, activeSlices, opts) {
 
   if (!activeSlices || activeSlices.length === 0) return '';
 
-  // EN MODO PUZZLE 3D: Dibujar Planta de Retícula Ortogonal (Serie A × Serie B) con nudos de encaje
+  // EN MODO PUZZLE 3D: Dibujar Planta de Retícula Ortogonal (Serie A × Serie B + barra Z si hay 3 ejes) con nudos de encaje
   if (state.constructionMode === 'puzzle3d' && typeof getPuzzleAxesConfig === 'function') {
     const cfg = getPuzzleAxesConfig();
     const spanA = Math.max(20, state.dimsMM[cfg.axisA] || 100);
@@ -9389,9 +9410,15 @@ function generateStepStackElevationSVG(slice, stepIdx, activeSlices, opts) {
     const halfA = spanA * 0.5;
     const halfB = spanB * 0.5;
 
-    const padX = Math.max(18, spanA * 0.16);
+    const slicesCAll = cfg.is3Axes ? activeSlices.filter((s) => s.puzzleSeries === 'C') : [];
+    const hasZPanel = Boolean(cfg.is3Axes && slicesCAll.length > 0);
+    const zGaugeW = hasZPanel ? Math.max(26, spanA * 0.24) : 0;
+    const zGap = hasZPanel ? Math.max(8, spanA * 0.06) : 0;
+
+    const padX = Math.max(18, spanA * 0.14);
+    const padRight = Math.max(16, spanA * 0.12);
     const padY = Math.max(18, spanB * 0.16);
-    const vbW = spanA + padX * 2;
+    const vbW = padX + spanA + zGap + zGaugeW + padRight;
     const vbH = spanB + padY * 2;
 
     const toX = (coordA) => (padX + (Number(coordA) + halfA));
@@ -9417,13 +9444,60 @@ function generateStepStackElevationSVG(slice, stepIdx, activeSlices, opts) {
     );
 
     const slotW = Math.max(1.2, state.puzzleMaterialThicknessMM);
-    const lblFont = Math.max(6.0, Math.min(vbW, vbH) * 0.042).toFixed(1);
+    const lblFont = Math.max(6.0, Math.min(vbW, vbH) * 0.04).toFixed(1);
+    const miniFont = Math.max(4.8, Math.min(vbW, vbH) * 0.032).toFixed(1);
 
     const infoA = typeof getPuzzleSlice2DAxes === 'function' ? getPuzzleSlice2DAxes(cfg.axisA, cfg.axisB) : { uAxis: 'x' };
     const infoB = typeof getPuzzleSlice2DAxes === 'function' ? getPuzzleSlice2DAxes(cfg.axisB, cfg.axisA) : { uAxis: 'x' };
+    const mountedIdxSet = new Set(activeSlices.slice(0, stepIdx).map((s) => s.index));
 
-    // Dibujar todas las costillas de la retícula en orden
+    // Dibujar primero las plantas Z (Serie C) montadas o activa como siluetas horizontales reales en el plano A × B
+    if (cfg.is3Axes) {
+      activeSlices.forEach((s, k) => {
+        if (s.puzzleSeries !== 'C' || !s.loops || s.loops.length === 0) return;
+        const isDone = k < stepIdx;
+        const isCurr = k === stepIdx;
+        if (!isDone && !isCurr) return;
+        const mapPoly = (pts) => {
+          if (!pts || pts.length < 3) return '';
+          // En sliceAxis === 'z', pt.x corresponde a X del mundo y pt.y corresponde a Y del mundo
+          const mapPt = (pt) => {
+            const cA = cfg.axisA === 'x' ? pt.x : pt.y;
+            const cB = cfg.axisB === 'y' ? pt.y : pt.x;
+            return { x: toX(cA), y: toY(cB) };
+          };
+          const p0 = mapPt(pts[0]);
+          let d = 'M ' + p0.x.toFixed(2) + ' ' + p0.y.toFixed(2);
+          for (let i = 1; i < pts.length; i++) {
+            const pi = mapPt(pts[i]);
+            d += ' L ' + pi.x.toFixed(2) + ' ' + pi.y.toFixed(2);
+          }
+          return d + ' Z';
+        };
+        let polyD = '';
+        s.loops.forEach((l) => {
+          const d = mapPoly(l.points);
+          if (d) polyD += d + ' ';
+        });
+        if (polyD.trim()) {
+          if (isCurr) {
+            svg.push(
+              '<path d="' + polyD.trim() + '" fill="' + currCol + '" fill-opacity="0.24" fill-rule="evenodd" ' +
+              'stroke="' + currCol + '" stroke-width="1.6" vector-effect="non-scaling-stroke" />'
+            );
+          } else {
+            svg.push(
+              '<path d="' + polyD.trim() + '" fill="' + doneCol + '" fill-opacity="0.07" fill-rule="evenodd" ' +
+              'stroke="' + doneCol + '" stroke-width="0.9" stroke-dasharray="3,2" vector-effect="non-scaling-stroke" />'
+            );
+          }
+        }
+      });
+    }
+
+    // Dibujar costillas verticales/ortogonales A y B de la retícula en su estado real (hecha / actual / pendiente)
     activeSlices.forEach((s, k) => {
+      if (s.puzzleSeries === 'C') return;
       const b2d = getSliceBounds2D(s);
       const isDone = k < stepIdx;
       const isCurr = k === stepIdx;
@@ -9443,7 +9517,7 @@ function generateStepStackElevationSVG(slice, stepIdx, activeSlices, opts) {
           '<rect x="' + (cx - slotW * 0.5).toFixed(2) + '" y="' + y1.toFixed(2) + '" width="' + slotW.toFixed(2) + '" height="' + hBar.toFixed(2) + '" ' +
           'fill="' + col + '" fill-opacity="' + op + '" stroke="' + col + '" stroke-width="' + (isCurr ? '1.5' : '0.7') + '"' + dash + ' vector-effect="non-scaling-stroke" />'
         );
-      } else {
+      } else if (s.puzzleSeries === 'B') {
         const cy = toY(s.coord);
         const minACoord = infoB.uAxis === 'x' ? b2d.minX : b2d.minY;
         const maxACoord = infoB.uAxis === 'x' ? b2d.maxX : b2d.maxY;
@@ -9457,28 +9531,92 @@ function generateStepStackElevationSVG(slice, stepIdx, activeSlices, opts) {
       }
     });
 
-    // Destacar los puntos de cruce (ranuras) de la costilla actual
-    if (slice.puzzleSlots && slice.puzzleSlots.length > 0) {
-      const nodeR = Math.max(1.8, Math.min(spanA, spanB) * 0.024).toFixed(2);
-      slice.puzzleSlots.forEach((sl) => {
-        const nx = slice.puzzleSeries === 'A' ? toX(slice.coord) : toX(sl.x);
-        const ny = slice.puzzleSeries === 'A' ? toY(sl.x) : toY(slice.coord);
+    // Barra lateral de cotas Z cuando el modo 3 Ejes (X × Y × Z) está activo
+    if (hasZPanel && cfg.axisC) {
+      const zx = padX + spanA + zGap;
+      const spanC = Math.max(20, state.dimsMM[cfg.axisC] || 100);
+      const halfC = spanC * 0.5;
+      const toZY = (coordC) => (padY + (spanB * (1 - (Number(coordC) + halfC) / spanC)));
+
+      svg.push(
+        '<rect x="' + zx.toFixed(2) + '" y="' + padY.toFixed(2) + '" width="' + zGaugeW.toFixed(2) + '" height="' + spanB.toFixed(2) + '" ' +
+        'fill="none" stroke="' + frameCol + '" stroke-width="0.9" stroke-dasharray="2,2" vector-effect="non-scaling-stroke" rx="2" />'
+      );
+      svg.push(
+        '<text x="' + (zx + zGaugeW * 0.5).toFixed(2) + '" y="' + (padY + 5).toFixed(2) + '" text-anchor="middle" dominant-baseline="central" ' +
+        'font-family="monospace, sans-serif" font-weight="bold" font-size="' + miniFont + '" fill="' + subCol + '">EJE ' + cfg.axisC.toUpperCase() + '</text>'
+      );
+
+      slicesCAll.forEach((sc) => {
+        const kIdx = activeSlices.findIndex((item) => item.index === sc.index);
+        const isDone = kIdx !== -1 && kIdx < stepIdx;
+        const isCurr = kIdx === stepIdx;
+        const col = isCurr ? currCol : (isDone ? doneCol : pendCol);
+        const zy = toZY(sc.coord);
+        const dash = (!isCurr && !isDone) ? ' stroke-dasharray="2,1.5"' : '';
         svg.push(
-          '<circle cx="' + nx.toFixed(2) + '" cy="' + ny.toFixed(2) + '" r="' + nodeR + '" ' +
-          'fill="#fbbf24" stroke="#0f172a" stroke-width="1.0" vector-effect="non-scaling-stroke" />'
+          '<line x1="' + (zx + 2).toFixed(2) + '" y1="' + zy.toFixed(2) + '" x2="' + (zx + zGaugeW * 0.52).toFixed(2) + '" y2="' + zy.toFixed(2) + '" ' +
+          'stroke="' + col + '" stroke-width="' + (isCurr ? '2.2' : '1.2') + '"' + dash + ' vector-effect="non-scaling-stroke" />'
+        );
+        svg.push(
+          '<text x="' + (zx + zGaugeW * 0.56).toFixed(2) + '" y="' + zy.toFixed(2) + '" text-anchor="start" dominant-baseline="central" ' +
+          'font-family="monospace, sans-serif" font-weight="' + (isCurr ? 'bold' : 'normal') + '" font-size="' + miniFont + '" fill="' + col + '">' +
+          escapeGuideXml(sc.puzzleCode || '') + '</text>'
         );
       });
     }
 
+    // Destacar los puntos de cruce (ranuras activas) de la costilla/planta actual:
+    // Verde = encaja con pieza ya montada · Ámbar = cruce futuro
+    const currentActiveSlots = (slice.puzzleSlots || slice.slots || []).filter((sl) => sl && !sl.skippedForAntiShear);
+    if (currentActiveSlots.length > 0) {
+      const nodeR = Math.max(1.8, Math.min(spanA, spanB) * 0.024).toFixed(2);
+      currentActiveSlots.forEach((sl) => {
+        const targetSlice = (typeof sl.targetSliceIndex === 'number' && state.slices) ? state.slices[sl.targetSliceIndex] : null;
+        if (!targetSlice) return;
+        let nx = null;
+        let ny = null;
+        if (slice.puzzleSeries === 'A' && targetSlice.puzzleSeries === 'B') {
+          nx = toX(slice.coord);
+          ny = toY(targetSlice.coord);
+        } else if (slice.puzzleSeries === 'B' && targetSlice.puzzleSeries === 'A') {
+          nx = toX(targetSlice.coord);
+          ny = toY(slice.coord);
+        } else if (slice.puzzleSeries === 'C' && targetSlice.puzzleSeries === 'A') {
+          nx = toX(targetSlice.coord);
+          ny = toY(sl.vMid);
+        } else if (slice.puzzleSeries === 'C' && targetSlice.puzzleSeries === 'B') {
+          nx = toX(sl.vMid);
+          ny = toY(targetSlice.coord);
+        } else if (slice.puzzleSeries === 'A' && targetSlice.puzzleSeries === 'C') {
+          nx = toX(slice.coord);
+          ny = toY(sl.vMid);
+        } else if (slice.puzzleSeries === 'B' && targetSlice.puzzleSeries === 'C') {
+          nx = toX(sl.vMid);
+          ny = toY(slice.coord);
+        }
+        if (nx === null || ny === null || !Number.isFinite(nx) || !Number.isFinite(ny)) return;
+        const isTargetMounted = mountedIdxSet.has(targetSlice.index);
+        const nodeCol = isTargetMounted ? '#10b981' : '#fbbf24';
+        svg.push(
+          '<circle cx="' + nx.toFixed(2) + '" cy="' + ny.toFixed(2) + '" r="' + nodeR + '" ' +
+          'fill="' + nodeCol + '" stroke="#0f172a" stroke-width="1.0" vector-effect="non-scaling-stroke" />'
+        );
+      });
+    }
+
+    const axesHeader = cfg.is3Axes
+      ? (cfg.axisA.toUpperCase() + ' × ' + cfg.axisB.toUpperCase() + ' × ' + cfg.axisC.toUpperCase())
+      : (cfg.axisA.toUpperCase() + ' × ' + cfg.axisB.toUpperCase());
     svg.push(
       '<text x="' + (vbW * 0.5).toFixed(2) + '" y="' + (padY * 0.52).toFixed(2) + '" text-anchor="middle" dominant-baseline="central" ' +
       'font-family="monospace, sans-serif" font-weight="bold" font-size="' + lblFont + '" fill="' + subCol + '">' +
-      'RETÍCULA ORTOGONAL (' + cfg.axisA.toUpperCase() + ' × ' + cfg.axisB.toUpperCase() + ') — COSTILLA ' + escapeGuideXml(slice.puzzleCode || '') + '</text>'
+      'RETÍCULA (' + axesHeader + ') — ' + escapeGuideXml(slice.puzzleCode || '') + '</text>'
     );
     svg.push(
       '<text x="' + (vbW * 0.5).toFixed(2) + '" y="' + (padY + spanB + padY * 0.55).toFixed(2) + '" text-anchor="middle" dominant-baseline="central" ' +
       'font-family="monospace, sans-serif" font-size="' + lblFont + '" fill="' + textCol + '">' +
-      '● Nudos amarillos = Ranuras de encaje sin pegamento</text>'
+      '● Verde: encaja ahora · ● Ámbar: cruce futuro</text>'
     );
 
     svg.push('</svg>');
@@ -9787,7 +9925,7 @@ function renderBoardInfoModalContent(bIdx) {
   vectorPreviewDiv.innerHTML =
     '<div class="flex items-center justify-between text-[11px]">' +
       '<span class="font-bold text-emerald-400">📐 Mapa Vectorial del Tablero #' + (board.boardIndex + 1) + '</span>' +
-      '<span class="text-slate-400">' + (isPuzzle ? 'Escala real 1:1 · Azul: Serie A ⊔ (Base) · Ámbar: Serie B ⊓ (Cruce)' : ('Escala real 1:1 · Color gradual de base (#1) a cima (#' + state.slices.length + ')')) + '</span>' +
+      '<span class="text-slate-400">' + (isPuzzle ? ('Escala real 1:1 · Azul: Serie A ⊔ · Ámbar: Serie B ⊓' + (state.puzzleAxes === 'xyz' ? ' · Verde: Serie C ⊞ (Plantas Z)' : '')) : ('Escala real 1:1 · Color gradual de base (#1) a cima (#' + state.slices.length + ')')) + '</span>' +
     '</div>' +
     generateBoardIllustrationSVG(board, { highlightSliceIndex: null, theme: 'dark', maxHeightPx: 220 });
   listContainer.appendChild(vectorPreviewDiv);
@@ -9840,10 +9978,14 @@ function renderBoardInfoModalContent(bIdx) {
 
       let guideTag = '<span class="text-slate-400">Sin guía</span>';
       if (isPuzzle) {
-        const sCount = sliceObj && sliceObj.puzzleSlots ? sliceObj.puzzleSlots.length : 0;
-        guideTag = isl.puzzleSeries === 'A'
-          ? '<span class="text-sky-300 font-semibold">[Serie A ⊔ · ' + sCount + ' ranura(s)]</span>'
-          : '<span class="text-amber-300 font-semibold">[Serie B ⊓ · ' + sCount + ' ranura(s)]</span>';
+        const sCount = sliceObj && sliceObj.puzzleSlots ? sliceObj.puzzleSlots.filter((sl) => sl && !sl.skippedForAntiShear).length : 0;
+        if (isl.puzzleSeries === 'C') {
+          guideTag = '<span class="text-emerald-300 font-semibold">[Serie C ⊞ · ' + sCount + ' ranura(s)]</span>';
+        } else if (isl.puzzleSeries === 'B') {
+          guideTag = '<span class="text-amber-300 font-semibold">[Serie B ⊓ · ' + sCount + ' ranura(s)]</span>';
+        } else {
+          guideTag = '<span class="text-sky-300 font-semibold">[Serie A ⊔ · ' + sCount + ' ranura(s)]</span>';
+        }
       } else {
         const hasSup = state.includeNextSliceGuide && pl.upperPolys && pl.upperPolys.length > 0;
         const hasInf = state.includePrevSliceGuide && pl.lowerPolys && pl.lowerPolys.length > 0;
@@ -9876,7 +10018,9 @@ function renderBoardInfoModalContent(bIdx) {
         '</div>';
     });
 
-    const headerBadgeBg = (isPuzzle && sliceObj && sliceObj.puzzleSeries === 'B') ? 'bg-amber-600' : 'bg-sky-600';
+    const headerBadgeBg = (isPuzzle && sliceObj && sliceObj.puzzleSeries === 'C')
+      ? 'bg-emerald-600'
+      : ((isPuzzle && sliceObj && sliceObj.puzzleSeries === 'B') ? 'bg-amber-600' : 'bg-sky-600');
     card.innerHTML =
       '<div class="flex flex-wrap items-center justify-between gap-2 mb-2">' +
         '<div class="flex items-center gap-2">' +
@@ -9905,12 +10049,41 @@ function openAssemblyGuideModal() {
   } else {
     recomputeBoardNesting();
   }
+  syncPuzzleGuideOrderUI();
   renderAssemblyGuideModalContent();
   const modal = document.getElementById('assemblyGuideModal');
   if (modal) {
     modal.classList.remove('hidden');
     modal.classList.add('flex');
   }
+}
+
+function syncPuzzleGuideOrderUI() {
+  const isPuzzle = state.constructionMode === 'puzzle3d';
+  const ctrl = document.getElementById('puzzleGuideOrderControl');
+  if (ctrl) {
+    ctrl.classList.toggle('hidden', !isPuzzle);
+    ctrl.classList.toggle('flex', isPuzzle);
+  }
+  const mode = state.puzzleGuideOrderMode === 'sequential' ? 'sequential' : 'structural';
+  const btnStruct = document.getElementById('btnGuideOrder_structural');
+  const btnSeq = document.getElementById('btnGuideOrder_sequential');
+  if (btnStruct) {
+    btnStruct.className = mode === 'structural'
+      ? 'px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold transition'
+      : 'px-2 py-0.5 rounded-full text-slate-400 hover:text-white font-medium transition';
+  }
+  if (btnSeq) {
+    btnSeq.className = mode === 'sequential'
+      ? 'px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-semibold transition'
+      : 'px-2 py-0.5 rounded-full text-slate-400 hover:text-white font-medium transition';
+  }
+}
+
+function setPuzzleGuideOrderMode(mode) {
+  state.puzzleGuideOrderMode = mode === 'sequential' ? 'sequential' : 'structural';
+  syncPuzzleGuideOrderUI();
+  renderAssemblyGuideModalContent();
 }
 
 function closeAssemblyGuideModal() {
@@ -9959,10 +10132,410 @@ function jumpToSliceAndBoardFromGuide(sliceIdx, boardIdx) {
   closeAssemblyGuideModal();
 }
 
+// =========================================================================
+// MOTOR DE ORDENACIÓN ESTRUCTURAL PARA PUZZLE 3D (OPCIÓN A) Y DIRECCIONES 3D
+// =========================================================================
+
+function getActivePuzzleSlotsForGuide(slice, selectedIndexSet) {
+  if (!slice) return [];
+  const raw = slice.puzzleSlots || slice.slots || [];
+  return raw.filter((sl) => sl && !sl.skippedForAntiShear && (!selectedIndexSet || selectedIndexSet.has(sl.targetSliceIndex)));
+}
+
+function getPuzzleSlotWorldDirection(sliceAxis, sl) {
+  const ax = String(sliceAxis || 'x').toLowerCase();
+  const vAxis2D = sl && sl.vAxis ? String(sl.vAxis).toLowerCase() : 'y';
+  const openPos = sl ? Boolean(sl.openPositive) : true;
+
+  let worldAxis = 'z';
+  if (ax === 'x') {
+    worldAxis = vAxis2D === 'y' ? 'z' : 'y';
+  } else if (ax === 'y') {
+    worldAxis = vAxis2D === 'y' ? 'z' : 'x';
+  } else {
+    worldAxis = vAxis2D === 'y' ? 'y' : 'x';
+  }
+
+  if (worldAxis === 'z') {
+    return {
+      worldAxis: 'z',
+      positive: openPos,
+      isVertical: true,
+      openLabel: openPos ? 'ARRIBA (+Z ⊔)' : 'ABAJO (-Z ⊓)',
+      slideDirLabel: openPos ? 'desde abajo hacia arriba (↑)' : 'de arriba hacia abajo (↓)'
+    };
+  }
+  const AX = worldAxis.toUpperCase();
+  return {
+    worldAxis: worldAxis,
+    positive: openPos,
+    isVertical: false,
+    openLabel: (openPos ? '+' : '-') + AX,
+    slideDirLabel: 'en eje ' + AX + ' (desde ' + (openPos ? '-' : '+') + AX + ' hacia ' + (openPos ? '+' : '-') + AX + ')'
+  };
+}
+
+function summarizeSliceSlotDirections(slice, activeSlots) {
+  if (!activeSlots || activeSlots.length === 0) return 'Sin ranuras activas';
+  const ax = slice && slice.sliceAxis ? slice.sliceAxis : 'x';
+  const labels = [];
+  const seen = new Set();
+  activeSlots.forEach((sl) => {
+    const dir = getPuzzleSlotWorldDirection(ax, sl);
+    if (!seen.has(dir.openLabel)) {
+      seen.add(dir.openLabel);
+      labels.push(dir.openLabel);
+    }
+  });
+  return labels.join(' y ');
+}
+
+function sortPuzzleSlicesCenterOut(list, refCoord) {
+  if (!list || list.length <= 1) return (list || []).slice();
+  const center = Number.isFinite(refCoord) ? refCoord : 0;
+  const rightSide = list
+    .filter((s) => Number(s.coord) >= center)
+    .sort((a, b) => Math.abs(a.coord - center) - Math.abs(b.coord - center) || (a.coord - b.coord));
+  const leftSide = list
+    .filter((s) => Number(s.coord) < center)
+    .sort((a, b) => Math.abs(a.coord - center) - Math.abs(b.coord - center) || (b.coord - a.coord));
+  const out = [];
+  const maxLen = Math.max(rightSide.length, leftSide.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (i < rightSide.length) out.push(rightSide[i]);
+    if (i < leftSide.length) out.push(leftSide[i]);
+  }
+  return out;
+}
+
+function orderPuzzleSlicesForAssembly(selectedSlices, mode) {
+  const effectiveMode = mode === 'sequential' ? 'sequential' : 'structural';
+  const sliceByIndex = new Map();
+  const selectedIndexSet = new Set();
+  selectedSlices.forEach((s) => {
+    sliceByIndex.set(s.index, s);
+    selectedIndexSet.add(s.index);
+  });
+
+  const activeSlotsByIdx = new Map();
+  selectedSlices.forEach((s) => {
+    activeSlotsByIdx.set(s.index, getActivePuzzleSlotsForGuide(s, selectedIndexSet));
+  });
+
+  const connects = (s1, s2) => {
+    if (!s1 || !s2) return false;
+    const slots1 = activeSlotsByIdx.get(s1.index) || [];
+    for (let i = 0; i < slots1.length; i++) {
+      if (slots1[i].targetSliceIndex === s2.index) return true;
+    }
+    return false;
+  };
+
+  const countCrossesWithList = (s, list) => {
+    let cnt = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (connects(s, list[i])) cnt++;
+    }
+    return cnt;
+  };
+
+  const orderedEntries = []; // [{ slice, phaseId, phaseTitle, phaseSubtitle, roleKind }]
+  const placedSet = new Set();
+  const pushEntry = (slice, phaseId, phaseTitle, phaseSubtitle, roleKind) => {
+    if (!slice || placedSet.has(slice.index)) return;
+    placedSet.add(slice.index);
+    orderedEntries.push({ slice, phaseId, phaseTitle, phaseSubtitle, roleKind });
+  };
+
+  const bySeriesAndCoord = (a, b) => {
+    const sa = typeof a.seriesIndex === 'number' ? a.seriesIndex : a.index;
+    const sb = typeof b.seriesIndex === 'number' ? b.seriesIndex : b.index;
+    return sa - sb || (a.coord - b.coord);
+  };
+
+  const allA = selectedSlices.filter((s) => s.puzzleSeries === 'A' && !s.isPuzzleSolidCap).sort(bySeriesAndCoord);
+  const allB = selectedSlices.filter((s) => s.puzzleSeries === 'B' && !s.isPuzzleSolidCap).sort(bySeriesAndCoord);
+  const allC = selectedSlices.filter((s) => s.puzzleSeries === 'C' && !s.isPuzzleSolidCap).sort((a, b) => a.coord - b.coord);
+  const solidCaps = selectedSlices.filter((s) => Boolean(s.isPuzzleSolidCap));
+
+  if (effectiveMode === 'sequential') {
+    const seqSeries = [
+      { list: allA, id: 'seq_a', title: 'Fase 1 · Serie A', sub: 'Costillas primarias en orden secuencial', role: 'seq_a' },
+      { list: allB, id: 'seq_b', title: 'Fase 2 · Serie B', sub: 'Costillas transversales en orden secuencial', role: 'seq_b' },
+      { list: allC, id: 'seq_c', title: 'Fase 3 · Serie C (Plantas Z)', sub: 'Plantas horizontales del 3.er eje', role: 'seq_c' }
+    ];
+    seqSeries.forEach((grp) => {
+      grp.list.forEach((s) => {
+        pushEntry(s, grp.id, grp.title, grp.sub, s.isPuzzleSolidCap ? 'solid_cap' : (s.isFloatingAboveFloor ? 'floating' : grp.role));
+      });
+    });
+    solidCaps.forEach((s) => {
+      pushEntry(s, 'caps', 'Fase final · Tapas sólidas', 'Cierre sólido de extremos', 'solid_cap');
+    });
+    selectedSlices.forEach((s) => {
+      if (!placedSet.has(s.index)) {
+        pushEntry(s, 'other', 'Piezas adicionales', 'Costillas restantes', 'seq_a');
+      }
+    });
+  } else {
+    // MODO ESTRUCTURAL (OPCIÓN A):
+    // Fase 1: Núcleo autoestable (cruz central A + B apoyada en mesa)
+    // Fase 2: Armazón portante (A y B apoyadas en suelo, del centro hacia los extremos)
+    // Fase 3: 3.er Eje / Plantas horizontales Z (de abajo hacia arriba)
+    // Fase 4: Costillas autosustentantes flotantes y tapas sólidas
+    const groundedA = allA.filter((s) => !s.isFloatingAboveFloor);
+    const groundedB = allB.filter((s) => !s.isFloatingAboveFloor);
+    const candA = groundedA.length > 0 ? groundedA : allA;
+    const candB = groundedB.length > 0 ? groundedB : allB;
+
+    const getCenterCoord = (list) => {
+      if (!list || list.length === 0) return 0;
+      let minC = Infinity;
+      let maxC = -Infinity;
+      list.forEach((s) => {
+        if (s.coord < minC) minC = s.coord;
+        if (s.coord > maxC) maxC = s.coord;
+      });
+      return (minC + maxC) * 0.5;
+    };
+
+    const midA = getCenterCoord(candA);
+    const midB = getCenterCoord(candB);
+    const spanCenterA = Math.max(10, (candA.length > 1 ? Math.abs(candA[candA.length - 1].coord - candA[0].coord) : 100));
+    const spanCenterB = Math.max(10, (candB.length > 1 ? Math.abs(candB[candB.length - 1].coord - candB[0].coord) : 100));
+
+    let coreA = null;
+    let coreB = null;
+
+    if (candA.length > 0 && candB.length > 0) {
+      let bestScore = -Infinity;
+      for (let i = 0; i < candA.length; i++) {
+        const a = candA[i];
+        const connA = countCrossesWithList(a, candB);
+        const slotsA = (activeSlotsByIdx.get(a.index) || []).length;
+        const normDistA = Math.abs(a.coord - midA) / spanCenterA;
+
+        for (let j = 0; j < candB.length; j++) {
+          const b = candB[j];
+          const pairCrosses = connects(a, b) ? 1 : 0;
+          const groundedBonus = (!a.isFloatingAboveFloor ? 1 : 0) + (!b.isFloatingAboveFloor ? 1 : 0);
+          const connB = countCrossesWithList(b, candA);
+          const slotsB = (activeSlotsByIdx.get(b.index) || []).length;
+          const normDistB = Math.abs(b.coord - midB) / spanCenterB;
+          const centerScore = Math.max(0, 2 - (normDistA + normDistB));
+          const score =
+            pairCrosses * 10000 +
+            groundedBonus * 2000 +
+            (connA + connB) * 50 +
+            (slotsA + slotsB) * 10 +
+            centerScore * 20;
+
+          if (score > bestScore) {
+            bestScore = score;
+            coreA = a;
+            coreB = b;
+          }
+        }
+      }
+    } else if (candA.length > 0) {
+      coreA = sortPuzzleSlicesCenterOut(candA, midA)[0];
+    } else if (candB.length > 0) {
+      coreB = sortPuzzleSlicesCenterOut(candB, midB)[0];
+    }
+
+    const coreTitle = 'Fase 1 · Núcleo Autoestable';
+    const coreSub = 'Cruz central apoyada en la mesa para sostener la pieza en pie desde el Paso 2';
+    if (coreA && coreB) {
+      if (coreA.isFloatingAboveFloor && !coreB.isFloatingAboveFloor) {
+        pushEntry(coreB, 'core', coreTitle, coreSub, 'core_b');
+        pushEntry(coreA, 'core', coreTitle, coreSub, 'core_a');
+      } else {
+        pushEntry(coreA, 'core', coreTitle, coreSub, 'core_a');
+        pushEntry(coreB, 'core', coreTitle, coreSub, 'core_b');
+      }
+    } else if (coreA) {
+      pushEntry(coreA, 'core', coreTitle, coreSub, 'core_a');
+    } else if (coreB) {
+      pushEntry(coreB, 'core', coreTitle, coreSub, 'core_b');
+    }
+
+    // Fase 2: Armazón portante (del centro hacia los extremos)
+    const scafTitle = 'Fase 2 · Armazón Portante (centro → extremos)';
+    const scafSub = 'Completar las costillas verticales apoyadas en la mesa equilibrando el peso hacia los lados';
+    const refCoordA = coreA ? coreA.coord : midA;
+    const refCoordB = coreB ? coreB.coord : midB;
+
+    const remGroundedA = sortPuzzleSlicesCenterOut(
+      groundedA.filter((s) => !placedSet.has(s.index)),
+      refCoordA
+    );
+    const remGroundedA_withCore = coreB ? remGroundedA.filter((s) => connects(s, coreB)) : remGroundedA;
+    const remGroundedA_withoutCore = coreB ? remGroundedA.filter((s) => !connects(s, coreB)) : [];
+
+    remGroundedA_withCore.forEach((s) => {
+      pushEntry(s, 'scaffold', scafTitle, scafSub, 'scaffold_a');
+    });
+
+    const mountedA = orderedEntries.filter((e) => e.slice.puzzleSeries === 'A').map((e) => e.slice);
+    const remGroundedB = sortPuzzleSlicesCenterOut(
+      groundedB.filter((s) => !placedSet.has(s.index)),
+      refCoordB
+    );
+    const remGroundedB_connected = remGroundedB.filter((s) => countCrossesWithList(s, mountedA) > 0);
+    const remGroundedB_rest = remGroundedB.filter((s) => countCrossesWithList(s, mountedA) === 0);
+
+    remGroundedB_connected.forEach((s) => {
+      pushEntry(s, 'scaffold', scafTitle, scafSub, 'scaffold_b');
+    });
+    remGroundedA_withoutCore.forEach((s) => {
+      pushEntry(s, 'scaffold', scafTitle, scafSub, 'scaffold_a');
+    });
+    remGroundedB_rest.forEach((s) => {
+      pushEntry(s, 'scaffold', scafTitle, scafSub, 'scaffold_b');
+    });
+
+    // Fase 3: 3.er Eje / Plantas horizontales (Z) de abajo hacia arriba
+    if (allC.length > 0) {
+      const axisCTitle = 'Fase 3 · 3.er Eje — Plantas Horizontales (Z)';
+      const axisCSub = 'Traba horizontal de abajo hacia arriba una vez erigido el armazón vertical';
+      allC.forEach((s) => {
+        pushEntry(s, 'axis_c', axisCTitle, axisCSub, 'axis_c');
+      });
+    }
+
+    // Fase 4: Costillas autosustentantes flotantes y tapas sólidas
+    const remFloatingA = sortPuzzleSlicesCenterOut(
+      allA.filter((s) => !placedSet.has(s.index)),
+      refCoordA
+    );
+    const remFloatingB = sortPuzzleSlicesCenterOut(
+      allB.filter((s) => !placedSet.has(s.index)),
+      refCoordB
+    );
+    const mountedSlicesSoFar = () => orderedEntries.map((e) => e.slice);
+    remFloatingA.sort((a, b) => countCrossesWithList(b, mountedSlicesSoFar()) - countCrossesWithList(a, mountedSlicesSoFar()));
+    remFloatingB.sort((a, b) => countCrossesWithList(b, mountedSlicesSoFar()) - countCrossesWithList(a, mountedSlicesSoFar()));
+
+    const floatTitle = 'Fase 4 · Costillas Autosustentantes y Cierre';
+    const floatSub = 'Costillas en voladizo soportadas por las ranuras del armazón y tapas sólidas finales';
+    remFloatingA.forEach((s) => pushEntry(s, 'floating', floatTitle, floatSub, 'floating'));
+    remFloatingB.forEach((s) => pushEntry(s, 'floating', floatTitle, floatSub, 'floating'));
+
+    const capOrderWeight = { A: 0, B: 1, C: 2 };
+    solidCaps
+      .slice()
+      .sort((a, b) => (capOrderWeight[a.puzzleSeries] || 0) - (capOrderWeight[b.puzzleSeries] || 0) || (a.coord - b.coord))
+      .forEach((s) => {
+        pushEntry(s, 'floating', floatTitle, floatSub, 'solid_cap');
+      });
+
+    selectedSlices.forEach((s) => {
+      if (!placedSet.has(s.index)) {
+        pushEntry(s, 'floating', floatTitle, floatSub, s.isPuzzleSolidCap ? 'solid_cap' : 'floating');
+      }
+    });
+  }
+
+  // Renumerar las fases presentes secuencialmente (Fase 1, Fase 2, ...) para no dejar huecos
+  const phaseNumberById = new Map();
+  const puzzlePhasesSummary = [];
+  let nextPhaseNum = 1;
+  orderedEntries.forEach((entry) => {
+    if (!phaseNumberById.has(entry.phaseId)) {
+      const num = nextPhaseNum++;
+      phaseNumberById.set(entry.phaseId, num);
+      const rawTitle = entry.phaseTitle.replace(/^Fase \d+\s*·\s*/i, '');
+      const normalizedTitle = 'Fase ' + num + ' · ' + rawTitle;
+      puzzlePhasesSummary.push({
+        phaseNumber: num,
+        phaseId: entry.phaseId,
+        phaseTitle: normalizedTitle,
+        phaseSubtitle: entry.phaseSubtitle,
+        codes: []
+      });
+    }
+    const pNum = phaseNumberById.get(entry.phaseId);
+    const phaseObj = puzzlePhasesSummary[pNum - 1];
+    entry.phaseNumber = pNum;
+    entry.phaseTitle = phaseObj.phaseTitle;
+    phaseObj.codes.push(entry.slice.puzzleCode || ('#' + (entry.slice.index + 1)));
+  });
+
+  // Construir metadatos de cada paso sabiendo exactamente qué piezas ya están montadas en ese instante
+  const stepMetaBySliceIndex = new Map();
+  const mountedSoFar = new Set();
+
+  orderedEntries.forEach((entry, stepIdx) => {
+    const s = entry.slice;
+    const activeSlots = activeSlotsByIdx.get(s.index) || [];
+    const alreadyMountedTargets = [];
+    const futureTargets = [];
+    const alreadyMountedBySeries = { A: [], B: [], C: [] };
+    const futureBySeries = { A: [], B: [], C: [] };
+    const seenMounted = new Set();
+    const seenFuture = new Set();
+
+    activeSlots.forEach((sl) => {
+      const target = sliceByIndex.get(sl.targetSliceIndex);
+      if (!target) return;
+      const tCode = target.puzzleCode || sl.targetCode || ('#' + (target.index + 1));
+      const tSer = target.puzzleSeries || 'B';
+      if (mountedSoFar.has(target.index)) {
+        if (!seenMounted.has(target.index)) {
+          seenMounted.add(target.index);
+          alreadyMountedTargets.push(tCode);
+          if (alreadyMountedBySeries[tSer]) alreadyMountedBySeries[tSer].push({ code: tCode, slot: sl, slice: target });
+        }
+      } else if (!seenFuture.has(target.index)) {
+        seenFuture.add(target.index);
+        futureTargets.push(tCode);
+        if (futureBySeries[tSer]) futureBySeries[tSer].push({ code: tCode, slot: sl, slice: target });
+      }
+    });
+
+    const hasSlotsA = activeSlots.some((sl) => {
+      const t = sliceByIndex.get(sl.targetSliceIndex);
+      return t && t.puzzleSeries === 'A';
+    });
+    const hasSlotsB = activeSlots.some((sl) => {
+      const t = sliceByIndex.get(sl.targetSliceIndex);
+      return t && t.puzzleSeries === 'B';
+    });
+    const hasDualAxisCLock = Boolean(s.puzzleSeries === 'C' && hasSlotsA && hasSlotsB);
+
+    stepMetaBySliceIndex.set(s.index, {
+      stepIdx: stepIdx,
+      phaseNumber: entry.phaseNumber,
+      phaseId: entry.phaseId,
+      phaseTitle: entry.phaseTitle,
+      phaseSubtitle: entry.phaseSubtitle,
+      roleKind: entry.roleKind,
+      activeSlots: activeSlots,
+      alreadyMountedTargets: alreadyMountedTargets,
+      futureTargets: futureTargets,
+      alreadyMountedBySeries: alreadyMountedBySeries,
+      futureBySeries: futureBySeries,
+      hasDualAxisCLock: hasDualAxisCLock,
+      slotDirectionSummary: summarizeSliceSlotDirections(s, activeSlots),
+      isFloating: Boolean(s.isFloatingAboveFloor),
+      isSolidCap: Boolean(s.isPuzzleSolidCap)
+    });
+
+    mountedSoFar.add(s.index);
+  });
+
+  return {
+    orderedSlices: orderedEntries.map((e) => e.slice),
+    stepMetaBySliceIndex,
+    puzzlePhasesSummary,
+    puzzleOrderMode: effectiveMode
+  };
+}
+
 // Construye el mapa de ubicación de cada lámina e isla en los tableros para la guía de montaje
 function buildAssemblyAndCuttingPlan() {
   const isPuzzle = state.constructionMode === 'puzzle3d';
-  const selectedSlices = state.slices.filter((s) => s.selected && s.loops && s.loops.some((l) => !l.isHole));
+  const rawSelectedSlices = state.slices.filter((s) => s.selected && s.loops && s.loops.some((l) => !l.isHole));
   // mapa: sliceIndex -> [{ islandCode, islandIdx, boardIndex, rotated, w, h, x, y, hasSup, hasInf, holesCount }]
   const slicePlacementsMap = new Map();
 
@@ -10007,6 +10580,19 @@ function buildAssemblyAndCuttingPlan() {
     list.sort((a, b) => a.islandIdx - b.islandIdx);
   });
 
+  let selectedSlices = rawSelectedSlices;
+  let puzzleOrderMode = null;
+  let stepMetaBySliceIndex = new Map();
+  let puzzlePhasesSummary = [];
+
+  if (isPuzzle && rawSelectedSlices.length > 0) {
+    const ordered = orderPuzzleSlicesForAssembly(rawSelectedSlices, state.puzzleGuideOrderMode || 'structural');
+    selectedSlices = ordered.orderedSlices;
+    puzzleOrderMode = ordered.puzzleOrderMode;
+    stepMetaBySliceIndex = ordered.stepMetaBySliceIndex;
+    puzzlePhasesSummary = ordered.puzzlePhasesSummary;
+  }
+
   // Determinar el orden recomendado de corte de tableros para poder empezar a montar desde el paso 1
   const boardPriorityOrder = [];
   const seenBoards = new Set();
@@ -10029,17 +10615,108 @@ function buildAssemblyAndCuttingPlan() {
   return {
     selectedSlices,
     slicePlacementsMap,
-    boardPriorityOrder
+    boardPriorityOrder,
+    puzzleOrderMode,
+    stepMetaBySliceIndex,
+    puzzlePhasesSummary
+  };
+}
+
+function getPuzzleEntrySlideDirectionText(slice, activeSlots, targetFilterFn) {
+  const ax = slice && slice.sliceAxis ? slice.sliceAxis : 'x';
+  const relevant = (activeSlots || []).filter((sl) => (!targetFilterFn || targetFilterFn(sl)));
+  if (relevant.length === 0) return 'en su posición correspondiente';
+  const dirs = [];
+  const seen = new Set();
+  relevant.forEach((sl) => {
+    const d = getPuzzleSlotWorldDirection(ax, sl);
+    if (!seen.has(d.slideDirLabel)) {
+      seen.add(d.slideDirLabel);
+      dirs.push(d.slideDirLabel);
+    }
+  });
+  return dirs.join(' / ');
+}
+
+function getPuzzleRoleMetaBadgeInfo(slice, stepMeta) {
+  const roleKind = stepMeta ? stepMeta.roleKind : (slice.puzzleSeries === 'C' ? 'seq_c' : (slice.puzzleSeries === 'B' ? 'seq_b' : 'seq_a'));
+  const dirSum = stepMeta ? stepMeta.slotDirectionSummary : '';
+
+  if (roleKind === 'solid_cap' || slice.isPuzzleSolidCap) {
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 text-[10px] font-bold">🏁 TAPA SÓLIDA DE CIERRE (Sin ranuras)</span>',
+      printLabel: 'TAPA SÓLIDA DE CIERRE (Sin ranuras)',
+      txtTag: '[TAPA SÓLIDA]',
+      phasePillStyle: 'background:#e0e7ff;color:#3730a3;border:1px solid #818cf8;'
+    };
+  }
+  if (roleKind === 'core_a' || roleKind === 'core_b') {
+    const ser = slice.puzzleSeries === 'B' ? 'SERIE B' : 'SERIE A';
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">🟢 NÚCLEO AUTOESTABLE · ' + ser + ' (' + escapeGuideXml(dirSum || 'Mesa') + ')</span>',
+      printLabel: 'NÚCLEO AUTOESTABLE · ' + ser + (dirSum ? (' (' + dirSum + ')') : ''),
+      txtTag: '[NÚCLEO · ' + ser + ']',
+      phasePillStyle: 'background:#d1fae5;color:#065f46;border:1px solid #34d399;'
+    };
+  }
+  if (roleKind === 'scaffold_a') {
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 text-[10px] font-bold">🟦 ARMAZÓN SERIE A · Apoyo en mesa (' + escapeGuideXml(dirSum || '+Z') + ')</span>',
+      printLabel: 'ARMAZÓN SERIE A (' + (dirSum || '+Z') + ')',
+      txtTag: '[ARMAZÓN · SERIE A]',
+      phasePillStyle: 'background:#e0f2fe;color:#075985;border:1px solid #38bdf8;'
+    };
+  }
+  if (roleKind === 'scaffold_b') {
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">🟧 ARMAZÓN SERIE B · Cruce portante (' + escapeGuideXml(dirSum || '-Z') + ')</span>',
+      printLabel: 'ARMAZÓN SERIE B (' + (dirSum || '-Z') + ')',
+      txtTag: '[ARMAZÓN · SERIE B]',
+      phasePillStyle: 'background:#fef3c7;color:#92400e;border:1px solid #fbbf24;'
+    };
+  }
+  if (roleKind === 'axis_c' || roleKind === 'seq_c' || slice.puzzleSeries === 'C') {
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-teal-500/20 text-teal-300 border border-teal-500/40 text-[10px] font-bold">🟩 SERIE C ⊞ · Planta horizontal Eje ' + (slice.sliceAxis || 'z').toUpperCase() + '</span>',
+      printLabel: 'SERIE C ⊞ · Planta horizontal (' + (dirSum || 'X/Y') + ')',
+      txtTag: '[SERIE C ⊞ · PLANTA ' + (slice.sliceAxis || 'z').toUpperCase() + ']',
+      phasePillStyle: 'background:#ccfbf1;color:#115e59;border:1px solid #2dd4bf;'
+    };
+  }
+  if (roleKind === 'floating' || slice.isFloatingAboveFloor) {
+    const clearStr = slice.floatingClearanceMM ? ('+' + slice.floatingClearanceMM + ' mm') : 'voladizo';
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/40 text-[10px] font-bold">🟣 AUTOSUSTENTANTE (' + clearStr + ') · Serie ' + (slice.puzzleSeries || 'A') + '</span>',
+      printLabel: 'AUTOSUSTENTANTE (' + clearStr + ') · Serie ' + (slice.puzzleSeries || 'A'),
+      txtTag: '[AUTOSUSTENTANTE · SERIE ' + (slice.puzzleSeries || 'A') + ']',
+      phasePillStyle: 'background:#ede9fe;color:#5b21b6;border:1px solid #a78bfa;'
+    };
+  }
+  if (slice.puzzleSeries === 'B') {
+    return {
+      modalBadge: '<span class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">🟧 SERIE B (' + escapeGuideXml(dirSum || '-Z ⊓') + ')</span>',
+      printLabel: 'SERIE B (' + (dirSum || '-Z ⊓') + ')',
+      txtTag: '[SERIE B]',
+      phasePillStyle: 'background:#fef3c7;color:#92400e;border:1px solid #fbbf24;'
+    };
+  }
+  return {
+    modalBadge: '<span class="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 text-[10px] font-bold">🟦 SERIE A (' + escapeGuideXml(dirSum || '+Z ⊔') + ')</span>',
+    printLabel: 'SERIE A (' + (dirSum || '+Z ⊔') + ')',
+    txtTag: '[SERIE A]',
+    phasePillStyle: 'background:#e0f2fe;color:#075985;border:1px solid #38bdf8;'
   };
 }
 
 // Genera el texto instructivo numerado ("1. Aplica adhesivo dentro de... 2. Asienta... 3. Deja hacia arriba...")
 // compartido entre el modal interactivo, la exportación HTML y la impresión PDF
-function buildStepInstructionHTML(slice, stepIdx, activeSlices, pls) {
+function buildStepInstructionHTML(slice, stepIdx, activeSlices, pls, stepMeta) {
   const isPuzzle = state.constructionMode === 'puzzle3d';
   const sIdx = slice.index;
   const sNum = sIdx + 1;
-  const sliceTitle = (isPuzzle && slice.puzzleCode) ? ('Costilla ' + escapeGuideXml(slice.puzzleCode)) : ('Lámina #' + sNum);
+  const sliceTitle = (isPuzzle && slice.puzzleCode)
+    ? ((slice.puzzleSeries === 'C' ? 'Planta ' : 'Costilla ') + escapeGuideXml(slice.puzzleCode))
+    : ('Lámina #' + sNum);
   const sliceAxisName = (slice.sliceAxis || state.axis).toUpperCase();
   const isBase = stepIdx === 0;
   const isTop = stepIdx === activeSlices.length - 1;
@@ -10048,20 +10725,135 @@ function buildStepInstructionHTML(slice, stepIdx, activeSlices, pls) {
     : '';
 
   if (isPuzzle) {
-    const slotTargets = (slice.puzzleSlots || []).map((sl) => sl.targetCode);
-    const uniqueTargets = Array.from(new Set(slotTargets));
+    const mountedIdxSet = new Set(activeSlices.slice(0, stepIdx).map((s) => s.index));
+    const activeSlots = (stepMeta && stepMeta.activeSlots)
+      ? stepMeta.activeSlots
+      : getActivePuzzleSlotsForGuide(slice, new Set(activeSlices.map((s) => s.index)));
+    const mountedTargets = (stepMeta && stepMeta.alreadyMountedTargets)
+      ? stepMeta.alreadyMountedTargets
+      : Array.from(new Set(activeSlots.filter((sl) => mountedIdxSet.has(sl.targetSliceIndex)).map((sl) => sl.targetCode)));
+    const futureTargets = (stepMeta && stepMeta.futureTargets)
+      ? stepMeta.futureTargets
+      : Array.from(new Set(activeSlots.filter((sl) => !mountedIdxSet.has(sl.targetSliceIndex)).map((sl) => sl.targetCode)));
+    const dirSummary = (stepMeta && stepMeta.slotDirectionSummary)
+      ? stepMeta.slotDirectionSummary
+      : summarizeSliceSlotDirections(slice, activeSlots);
+    const roleKind = stepMeta
+      ? stepMeta.roleKind
+      : (slice.isPuzzleSolidCap ? 'solid_cap' : (slice.isFloatingAboveFloor ? 'floating' : (slice.puzzleSeries === 'C' ? 'seq_c' : (slice.puzzleSeries === 'B' ? 'seq_b' : 'seq_a'))));
+
+    if (roleKind === 'solid_cap' || slice.isPuzzleSolidCap) {
+      return (
+        '1. ' + detachHint + 'Extrae la tapa sólida <strong>' + sliceTitle + '</strong> (sin ranuras de cruce). ' +
+        '2. Colócala en el extremo correspondiente del eje ' + sliceAxisName + ' (' + slice.coord.toFixed(1) + ' mm) como cierre exterior del conjunto.'
+      );
+    }
+
+    if (roleKind === 'core_a' || roleKind === 'core_b') {
+      if (stepIdx === 0) {
+        const nextStepSlice = activeSlices[stepIdx + 1];
+        const partnerCode = nextStepSlice && nextStepSlice.puzzleCode ? nextStepSlice.puzzleCode : (futureTargets[0] || '');
+        const orientationTxt = slice.sliceAxis === 'z'
+          ? 'en posición horizontal'
+          : ('verticalmente sobre la mesa paralela al eje ' + sliceAxisName);
+        return (
+          '1. ' + detachHint + 'Extrae la <strong>' + sliceTitle + '</strong> y apóyala ' + orientationTxt + ', con sus <strong>' + activeSlots.length + ' ranura(s) orientadas hacia ' + escapeGuideXml(dirSummary) + '</strong>. ' +
+          '2. Inicia el <strong>núcleo autoestable</strong>' + (partnerCode ? (' que quedará fijado en pie al instante en el siguiente paso al cruzar con <strong>' + escapeGuideXml(partnerCode) + '</strong>.') : '.') +
+          (futureTargets.length > 0 ? (' (Cruces previstos: <strong>' + escapeGuideXml(futureTargets.join(', ')) + '</strong>.)') : '')
+        );
+      }
+      const mountedStr = mountedTargets.length > 0 ? mountedTargets.join(', ') : (activeSlots[0] ? activeSlots[0].targetCode : '');
+      const slideText = getPuzzleEntrySlideDirectionText(slice, activeSlots, (sl) => mountedIdxSet.has(sl.targetSliceIndex));
+      const seatTxt = (slice.isFloatingAboveFloor || slice.sliceAxis === 'z')
+        ? 'hasta quedar enrasada sobre la pieza de apoyo'
+        : 'hasta que apoye firme en la mesa';
+      return (
+        '1. ' + detachHint + 'Toma la <strong>' + sliceTitle + '</strong> con sus <strong>' + activeSlots.length + ' ranura(s) abiertas hacia ' + escapeGuideXml(dirSummary) + '</strong>. ' +
+        '2. Deslízala <strong>' + escapeGuideXml(slideText) + '</strong> para encajarla a media madera sobre <strong>' + escapeGuideXml(mountedStr) + '</strong> ' + seatTxt + '. ' +
+        '<strong>¡Con este Paso 2 el núcleo queda autoestable en pie por sí solo!</strong>' +
+        (futureTargets.length > 0 ? (' Sus ranuras restantes recibirán después: <strong>' + escapeGuideXml(futureTargets.join(', ')) + '</strong>.') : '')
+      );
+    }
+
+    if (roleKind === 'scaffold_a') {
+      const slideText = getPuzzleEntrySlideDirectionText(slice, activeSlots, (sl) => mountedIdxSet.has(sl.targetSliceIndex));
+      return (
+        '1. ' + detachHint + 'Extrae la <strong>' + sliceTitle + '</strong> (apoyo en mesa, ranuras hacia <strong>' + escapeGuideXml(dirSummary) + '</strong>). ' +
+        (mountedTargets.length > 0
+          ? ('2. Encájala <strong>' + escapeGuideXml(slideText) + '</strong> sobre la(s) costilla(s) ya montada(s) <strong>' + escapeGuideXml(mountedTargets.join(', ')) + '</strong> para que quede sujeta verticalmente sin caerse.')
+          : ('2. Colócala paralela al eje ' + sliceAxisName + ' en su cota (' + slice.coord.toFixed(1) + ' mm).')) +
+        (futureTargets.length > 0 ? (' 3. Recibirá después: <strong>' + escapeGuideXml(futureTargets.join(', ')) + '</strong>.') : '')
+      );
+    }
+
+    if (roleKind === 'scaffold_b') {
+      const slideText = getPuzzleEntrySlideDirectionText(slice, activeSlots, (sl) => mountedIdxSet.has(sl.targetSliceIndex));
+      return (
+        '1. ' + detachHint + 'Toma la <strong>' + sliceTitle + '</strong> (ranuras hacia <strong>' + escapeGuideXml(dirSummary) + '</strong>). ' +
+        (mountedTargets.length > 0
+          ? ('2. Deslízala <strong>' + escapeGuideXml(slideText) + '</strong> encajando a la vez sobre las costillas portantes <strong>' + escapeGuideXml(mountedTargets.join(', ')) + '</strong> hasta quedar enrasada sin pegamento.')
+          : ('2. Sitúala en su posición del eje ' + sliceAxisName + ' (' + slice.coord.toFixed(1) + ' mm).')) +
+        (futureTargets.length > 0 ? (' 3. Quedará lista para recibir: <strong>' + escapeGuideXml(futureTargets.join(', ')) + '</strong>.') : '')
+      );
+    }
+
+    if (roleKind === 'axis_c' || roleKind === 'seq_c' || slice.puzzleSeries === 'C') {
+      const bySer = stepMeta && stepMeta.alreadyMountedBySeries ? stepMeta.alreadyMountedBySeries : null;
+      const targetsA = bySer ? bySer.A.map((x) => x.code) : [];
+      const targetsB = bySer ? bySer.B.map((x) => x.code) : [];
+      const allCrosses = mountedTargets.length > 0 ? mountedTargets : futureTargets;
+      const dualLock = Boolean(
+        (stepMeta && stepMeta.hasDualAxisCLock) ||
+        (targetsA.length > 0 && targetsB.length > 0)
+      );
+      let crossDesc = '';
+      if (targetsA.length > 0 || targetsB.length > 0) {
+        const parts = [];
+        if (targetsA.length > 0) parts.push('eje ' + (state.puzzleAxes === 'xyz' ? 'X' : 'A') + ' (<strong>' + escapeGuideXml(targetsA.join(', ')) + '</strong>)');
+        if (targetsB.length > 0) parts.push('eje ' + (state.puzzleAxes === 'xyz' ? 'Y' : 'B') + ' (<strong>' + escapeGuideXml(targetsB.join(', ')) + '</strong>)');
+        crossDesc = 'traba simultáneamente con ' + parts.join(' y ');
+      } else if (allCrosses.length > 0) {
+        crossDesc = 'encaja con <strong>' + escapeGuideXml(allCrosses.join(', ')) + '</strong>';
+      } else {
+        crossDesc = 'se sitúa en su cota horizontal ' + sliceAxisName + ' = ' + slice.coord.toFixed(1) + ' mm';
+      }
+
+      const dualNote = dualLock
+        ? ' <strong>⚠️ Encaje coordinado en 3 ejes:</strong> al cruzar a la vez con ambos ejes verticales, presenta ligeramente sueltas las costillas exteriores o encaja progresivamente desde el borde abierto antes de asentar a fondo.'
+        : '';
+      return (
+        '1. ' + detachHint + 'Toma la planta horizontal <strong>' + sliceTitle + '</strong> (cota ' + sliceAxisName + ' = ' + slice.coord.toFixed(1) + ' mm) con sus <strong>' + activeSlots.length + ' ranura(s) abiertas hacia ' + escapeGuideXml(dirSummary) + '</strong>. ' +
+        '2. Insértala horizontalmente: ' + crossDesc + '.' + dualNote +
+        (futureTargets.length > 0 ? (' 3. Sus ranuras restantes conectarán después con: <strong>' + escapeGuideXml(futureTargets.join(', ')) + '</strong>.') : '')
+      );
+    }
+
+    if (roleKind === 'floating' || slice.isFloatingAboveFloor) {
+      const clearTxt = slice.floatingClearanceMM ? (' (elevada +' + slice.floatingClearanceMM + ' mm sobre la mesa)') : '';
+      const slideText = getPuzzleEntrySlideDirectionText(slice, activeSlots, (sl) => mountedIdxSet.has(sl.targetSliceIndex));
+      return (
+        '1. ' + detachHint + 'Toma la costilla autosustentante <strong>' + sliceTitle + '</strong>' + clearTxt + ' con sus <strong>' + activeSlots.length + ' ranura(s) hacia ' + escapeGuideXml(dirSummary) + '</strong>. ' +
+        (mountedTargets.length > 0
+          ? ('2. Deslízala <strong>' + escapeGuideXml(slideText) + '</strong> encajándola directamente sobre el armazón ya firme (<strong>' + escapeGuideXml(mountedTargets.join(', ')) + '</strong>) hasta quedar suspendida sin tocar la mesa.')
+          : ('2. Insértala sobre las ranuras de soporte indicadas (' + escapeGuideXml(futureTargets.join(', ')) + ').'))
+      );
+    }
+
+    // Fallback para modo secuencial en Serie A o Serie B (con soporte para xy/xz/yz)
+    const seqTargets = mountedTargets.length > 0 ? mountedTargets : futureTargets;
+    const seqSlideText = getPuzzleEntrySlideDirectionText(slice, activeSlots, mountedTargets.length > 0 ? ((sl) => mountedIdxSet.has(sl.targetSliceIndex)) : null);
     if (slice.puzzleSeries === 'A') {
       return (
-        '1. ' + detachHint + 'Extrae la <strong>' + sliceTitle + '</strong> y colócala en posición vertical paralela al eje ' + sliceAxisName + ' con sus <strong>' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + ' ranura(s) abiertas mirando hacia ARRIBA (⊔)</strong>. ' +
-        (uniqueTargets.length > 0
-          ? ('2. Sus ranuras superiores recibirán más adelante por presión (sin pegamento) las costillas transversales: <strong>' + escapeGuideXml(uniqueTargets.join(', ')) + '</strong>.')
-          : '2. Esta costilla exterior no requiere cruces activos.')
+        '1. ' + detachHint + 'Extrae la <strong>' + sliceTitle + '</strong> y colócala paralela al eje ' + sliceAxisName + ' con sus <strong>' + activeSlots.length + ' ranura(s) abiertas hacia ' + escapeGuideXml(dirSummary) + '</strong>. ' +
+        (futureTargets.length > 0
+          ? ('2. Sus ranuras recibirán por presión (sin pegamento) las piezas transversales: <strong>' + escapeGuideXml(futureTargets.join(', ')) + '</strong>.')
+          : '2. Esta costilla no requiere cruces activos pendientes.')
       );
     }
     return (
-      '1. ' + detachHint + 'Toma la <strong>' + sliceTitle + '</strong> con sus <strong>' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + ' ranura(s) abiertas mirando hacia ABAJO (⊓)</strong>. ' +
-      (uniqueTargets.length > 0
-        ? ('2. Deslízala verticalmente de arriba hacia abajo (↓) encajando sus ranuras a media madera sobre las costillas <strong>' + escapeGuideXml(uniqueTargets.join(', ')) + '</strong> de la Serie A hasta que ambos bordes queden enrasados sin usar pegamento.')
+      '1. ' + detachHint + 'Toma la <strong>' + sliceTitle + '</strong> con sus <strong>' + activeSlots.length + ' ranura(s) abiertas hacia ' + escapeGuideXml(dirSummary) + '</strong>. ' +
+      (seqTargets.length > 0
+        ? ('2. Deslízala <strong>' + escapeGuideXml(seqSlideText) + '</strong> encajando sus ranuras a media madera sobre <strong>' + escapeGuideXml(seqTargets.join(', ')) + '</strong> hasta quedar enrasada sin usar pegamento.')
         : '2. Sitúala en su posición correspondiente del eje ' + sliceAxisName + '.')
     );
   }
@@ -10096,6 +10888,7 @@ function buildStepInstructionHTML(slice, stepIdx, activeSlices, pls) {
 function renderAssemblyGuideModalContent() {
   const container = document.getElementById('assemblyGuideContent');
   const subEl = document.getElementById('assemblyGuideSub');
+  const titleEl = document.getElementById('assemblyGuideTitle');
   const progBadge = document.getElementById('assemblyProgressBadge');
   if (!container) return;
 
@@ -10104,6 +10897,13 @@ function renderAssemblyGuideModalContent() {
   const dec = state.unit === 'm' ? 3 : 1;
   const u = state.unit;
   const axisName = state.axis.toUpperCase();
+
+  syncPuzzleGuideOrderUI();
+  if (titleEl) {
+    titleEl.textContent = isPuzzle
+      ? 'Guía Ilustrada de Corte y Ensamblaje (Puzzle 3D)'
+      : 'Guía Ilustrada de Corte y Montaje (De Abajo a Arriba)';
+  }
 
   const plan = buildAssemblyAndCuttingPlan();
   const activeSlices = plan.selectedSlices;
@@ -10213,7 +11013,7 @@ function renderAssemblyGuideModalContent() {
           '<div class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-[11px]">' +
             '<div class="p-2 rounded-lg bg-emerald-950/30 border border-emerald-500/30">' +
               '<span class="font-bold text-emerald-400 block">1º GRABADO TEXTO (#008800)</span>' +
-              '<span class="text-slate-400 text-[10px]">Graba primero el código <code>' + (isPuzzle ? 'X1 / Y1' : '#N') + '</code> mientras el tablero está intacto.</span>' +
+              '<span class="text-slate-400 text-[10px]">Graba primero el código <code>' + (isPuzzle ? (state.puzzleAxes === 'xyz' ? 'X1 / Y1 / Z1' : 'A1 / B1') : '#N') + '</code> mientras el tablero está intacto.</span>' +
             '</div>' +
             '<div class="p-2 rounded-lg bg-amber-950/30 border border-amber-500/30">' +
               '<span class="font-bold text-amber-300 block">' + (isPuzzle ? '2º RANURAS MEDIA MADERA' : '2º GUÍAS PEGADO (#ff8800 / #9900ff)') + '</span>' +
@@ -10235,7 +11035,9 @@ function renderAssemblyGuideModalContent() {
           '<div class="space-y-1">' +
             '<span class="text-[11px] font-bold text-emerald-300 block">B) Secuencia Recomendada de Tableros y Planos de Distribución:</span>' +
             '<p class="text-[11px] text-slate-300">' + (isPuzzle
-              ? 'Para ensamblar primero todas las costillas portantes de la <strong>Serie A (⊔ Base)</strong> y luego cruzar la <strong>Serie B (⊓ Cruce)</strong>, procesa los tableros en este orden:'
+              ? (plan.puzzleOrderMode === 'sequential'
+                  ? ('Para seguir el orden secuencial eje a eje (' + state.puzzleAxes.toUpperCase() + '), procesa los tableros en este orden:')
+                  : 'Para extraer primero el <strong>núcleo autoestable</strong>, seguir por el armazón portante y completar después el resto de piezas, procesa los tableros en este orden:')
               : 'Para empezar a ensamblar desde la base (<code>Lámina #1</code>) mientras el láser sigue cortando, procesa los tableros en este orden:') + '</p>' +
           '</div>' +
           '<div class="p-2.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] space-y-1.5">' +
@@ -10253,32 +11055,65 @@ function renderAssemblyGuideModalContent() {
   // =======================================================================
   if (state.assemblyGuideTab === 'all' || state.assemblyGuideTab === 'assembly') {
     let stepsHTML = '';
+    let lastPhaseNum = null;
+
+    if (isPuzzle && plan.puzzlePhasesSummary && plan.puzzlePhasesSummary.length > 0) {
+      const phasesCards = plan.puzzlePhasesSummary.map((ph) =>
+        '<div class="p-2 rounded-lg bg-slate-900/90 border border-slate-800 flex flex-col gap-1">' +
+          '<span class="text-[11px] font-bold text-emerald-300">' + escapeGuideXml(ph.phaseTitle) + '</span>' +
+          '<span class="text-[10px] text-slate-400 leading-snug">' + escapeGuideXml(ph.phaseSubtitle) + '</span>' +
+          '<span class="text-[10px] font-mono text-sky-300">' + escapeGuideXml(ph.codes.join(' → ')) + '</span>' +
+        '</div>'
+      ).join('');
+      stepsHTML +=
+        '<div class="p-3 rounded-xl bg-slate-950/75 border border-emerald-500/30 space-y-2">' +
+          '<div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">' +
+            '<span class="font-bold text-emerald-300">' +
+              (plan.puzzleOrderMode === 'sequential'
+                ? '📐 Estrategia activa: Secuencial por eje'
+                : '🏗️ Estrategia activa: Núcleo autoestable → Armazón → 3.er eje / Flotantes') +
+            '</span>' +
+            '<span class="text-slate-400">' + plan.puzzlePhasesSummary.length + ' fase(s) de montaje</span>' +
+          '</div>' +
+          '<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-' + Math.min(4, plan.puzzlePhasesSummary.length) + ' gap-2">' +
+            phasesCards +
+          '</div>' +
+        '</div>';
+    }
 
     activeSlices.forEach((slice, stepIdx) => {
       const sIdx = slice.index;
       const sNum = sIdx + 1;
-      const sliceTitle = (isPuzzle && slice.puzzleCode) ? ('Costilla ' + slice.puzzleCode) : ('Lámina #' + sNum);
+      const sliceTitle = (isPuzzle && slice.puzzleCode)
+        ? ((slice.puzzleSeries === 'C' ? 'Planta ' : 'Costilla ') + slice.puzzleCode)
+        : ('Lámina #' + sNum);
       const sliceAxisName = (slice.sliceAxis || state.axis).toUpperCase();
       const isBase = stepIdx === 0;
       const isTop = stepIdx === activeSlices.length - 1;
       const isDone = Boolean(state.assembledSlicesDone[sIdx]);
       const pls = plan.slicePlacementsMap.get(sIdx) || [];
       const accumHeightMM = (stepIdx + 1) * state.thickness;
+      const stepMeta = (isPuzzle && plan.stepMetaBySliceIndex) ? plan.stepMetaBySliceIndex.get(sIdx) : null;
+
+      if (isPuzzle && stepMeta && stepMeta.phaseNumber !== lastPhaseNum) {
+        lastPhaseNum = stepMeta.phaseNumber;
+        stepsHTML +=
+          '<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/90 border border-slate-700/80">' +
+            '<span class="text-xs font-bold text-emerald-300">' + escapeGuideXml(stepMeta.phaseTitle) + '</span>' +
+            '<span class="text-[11px] text-slate-400">' + escapeGuideXml(stepMeta.phaseSubtitle) + '</span>' +
+          '</div>';
+      }
 
       let roleBadge = '<span class="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 text-[10px] font-semibold">Capa Intermedia</span>';
       if (isPuzzle) {
-        if (slice.puzzleSeries === 'A') {
-          roleBadge = '<span class="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 text-[10px] font-bold">🟦 SERIE A ⊔ (Base portante · Ranuras ARRIBA)</span>';
-        } else {
-          roleBadge = '<span class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">🟧 SERIE B ⊓ (Cruce transversal · Ranuras ABAJO)</span>';
-        }
+        roleBadge = getPuzzleRoleMetaBadgeInfo(slice, stepMeta).modalBadge;
       } else if (isBase) {
         roleBadge = '<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">🟢 BASE INFERIOR (1ª en colocar)</span>';
       } else if (isTop) {
         roleBadge = '<span class="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 text-[10px] font-bold">🏁 CIMA SUPERIOR (Última capa)</span>';
       }
 
-      const instructionText = buildStepInstructionHTML(slice, stepIdx, activeSlices, pls);
+      const instructionText = buildStepInstructionHTML(slice, stepIdx, activeSlices, pls, stepMeta);
 
       // Tarjetas de cada isla perteneciente a esta lámina indicando en qué tablero buscarla
       let islandsLocateHTML = '';
@@ -10291,10 +11126,14 @@ function renderAssemblyGuideModalContent() {
         islandsLocateHTML = pls.map((p) => {
           let guideBadge = '<span class="text-slate-400">[Sin guía]</span>';
           if (isPuzzle) {
-            const sCount = slice.puzzleSlots ? slice.puzzleSlots.length : 0;
-            guideBadge = slice.puzzleSeries === 'A'
-              ? '<span class="text-sky-300 font-semibold">[Ranuras ⊔: ' + sCount + ']</span>'
-              : '<span class="text-amber-300 font-semibold">[Ranuras ⊓: ' + sCount + ']</span>';
+            const sCount = stepMeta ? stepMeta.activeSlots.length : (slice.puzzleSlots ? slice.puzzleSlots.filter((sl) => sl && !sl.skippedForAntiShear).length : 0);
+            if (slice.puzzleSeries === 'C') {
+              guideBadge = '<span class="text-emerald-300 font-semibold">[Ranuras ⊞: ' + sCount + ']</span>';
+            } else if (slice.puzzleSeries === 'B') {
+              guideBadge = '<span class="text-amber-300 font-semibold">[Ranuras ⊓: ' + sCount + ']</span>';
+            } else {
+              guideBadge = '<span class="text-sky-300 font-semibold">[Ranuras ⊔: ' + sCount + ']</span>';
+            }
           } else {
             if (p.hasSup && p.hasInf) guideBadge = '<span class="text-emerald-300 font-semibold">[Ambas: Sup+Inf]</span>';
             else if (p.hasSup) guideBadge = '<span class="text-amber-300 font-semibold">[Guía Sup]</span>';
@@ -10380,9 +11219,10 @@ function renderAssemblyGuideModalContent() {
           '</div>';
       }
 
+      const activeSlotCountModal = isPuzzle ? (stepMeta ? stepMeta.activeSlots.length : (slice.puzzleSlots ? slice.puzzleSlots.filter((sl) => sl && !sl.skippedForAntiShear).length : 0)) : 0;
       const rightHeaderStats = isPuzzle
         ? ('<span class="text-sky-300">' + sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm</span>' +
-           '<span class="text-amber-300">| Ranuras: ' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + '</span>')
+           '<span class="text-amber-300">| Ranuras: ' + activeSlotCountModal + '</span>')
         : ('<span class="text-sky-300">' + sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm</span>' +
            '<span class="text-slate-400">| Altura acum.: ' + accumHeightMM.toFixed(1) + ' mm</span>');
 
@@ -10419,7 +11259,11 @@ function renderAssemblyGuideModalContent() {
       '<section class="space-y-3">' +
         '<div class="flex items-center justify-between border-b border-slate-800 pb-2">' +
           '<h4 class="text-xs font-bold uppercase tracking-wider text-emerald-400">' +
-            (isPuzzle ? '🧩 2. Secuencia Ilustrada de Ensamblaje sin Pegamento (Serie A ⊔ → Serie B ⊓)' : '🧱 2. Secuencia Ilustrada de Montaje Paso a Paso (De Abajo a Arriba)') +
+            (isPuzzle
+              ? (plan.puzzleOrderMode === 'sequential'
+                  ? '🧩 2. Secuencia Ilustrada de Ensamblaje sin Pegamento (Secuencial por Eje)'
+                  : '🧩 2. Secuencia Ilustrada de Ensamblaje sin Pegamento (Núcleo Autoestable → Relleno)')
+              : '🧱 2. Secuencia Ilustrada de Montaje Paso a Paso (De Abajo a Arriba)') +
           '</h4>' +
           '<span class="text-[11px] text-slate-400">' +
             (isPuzzle ? 'Planos vectoriales de localización en tablero, ranuras a media madera y planta de cruces' : 'Planos vectoriales de localización en tablero, encaje 2D a 0° y alzado de apilado por capa') +
@@ -10485,15 +11329,22 @@ function generateIllustratedAssemblyGuideHTML() {
   activeSlices.forEach((slice, stepIdx) => {
     const sIdx = slice.index;
     const sNum = sIdx + 1;
-    const sliceTitle = (isPuzzle && slice.puzzleCode) ? ('Costilla ' + slice.puzzleCode) : ('Lámina #' + sNum);
+    const sliceTitle = (isPuzzle && slice.puzzleCode)
+      ? ((slice.puzzleSeries === 'C' ? 'Planta ' : 'Costilla ') + slice.puzzleCode)
+      : ('Lámina #' + sNum);
     const sliceAxisName = (slice.sliceAxis || state.axis).toUpperCase();
     const pls = plan.slicePlacementsMap.get(sIdx) || [];
     const accumH = ((stepIdx + 1) * state.thickness).toFixed(1);
+    const stepMeta = (isPuzzle && plan.stepMetaBySliceIndex) ? plan.stepMetaBySliceIndex.get(sIdx) : null;
+    const roleInfo = isPuzzle ? getPuzzleRoleMetaBadgeInfo(slice, stepMeta) : null;
     const roleLabel = isPuzzle
-      ? (slice.puzzleSeries === 'A' ? 'SERIE A ⊔ (Base · Ranuras ARRIBA)' : 'SERIE B ⊓ (Cruce · Ranuras ABAJO)')
+      ? roleInfo.printLabel
       : (stepIdx === 0
           ? 'BASE INFERIOR (1ª)'
           : (stepIdx === totalSteps - 1 ? 'CIMA SUPERIOR (Última)' : 'Capa Intermedia'));
+    const phasePillHtml = (isPuzzle && stepMeta)
+      ? ('<span class="phase-pill" style="' + roleInfo.phasePillStyle + '">F' + stepMeta.phaseNumber + '</span> ')
+      : '';
 
     const uniqueBoards = Array.from(new Set(pls.map((p) => p.boardIndex)));
     const locatorSvg = uniqueBoards.map((bIdx) =>
@@ -10514,11 +11365,15 @@ function generateIllustratedAssemblyGuideHTML() {
       maxHeightPx: 118
     });
 
+    const activePrintSlots = isPuzzle
+      ? (stepMeta ? stepMeta.activeSlots : (slice.puzzleSlots ? slice.puzzleSlots.filter((sl) => sl && !sl.skippedForAntiShear) : []))
+      : [];
+
     const rowsHtml = pls.map((p) => {
       let gType = 'Sin guía';
       if (isPuzzle) {
-        const targets = (slice.puzzleSlots || []).map((sl) => sl.targetCode).join(', ');
-        gType = (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + ' ranura(s)' + (targets ? (' → ' + targets) : '');
+        const targets = activePrintSlots.map((sl) => sl.targetCode).join(', ');
+        gType = activePrintSlots.length + ' ranura(s)' + (targets ? (' → ' + targets) : '');
       } else {
         gType = (p.hasSup && p.hasInf) ? 'Sup+Inf' : (p.hasSup ? 'Guía Sup (#N+1)' : (p.hasInf ? 'Guía Inf (#N-1)' : 'Sin guía'));
       }
@@ -10536,17 +11391,18 @@ function generateIllustratedAssemblyGuideHTML() {
     }).join('');
 
     const rightMetaHtml = isPuzzle
-      ? (sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm | Ranuras: <strong>' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + '</strong>')
+      ? (sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm | Ranuras: <strong>' + activePrintSlots.length + '</strong>')
       : (sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm | Alt. acum.: <strong>' + accumH + ' mm</strong>');
 
-    const stepInstructionHtml = buildStepInstructionHTML(slice, stepIdx, activeSlices, pls);
+    const stepInstructionHtml = buildStepInstructionHTML(slice, stepIdx, activeSlices, pls, stepMeta);
 
     stepCardsList.push(
       '<div class="card step-card">' +
         '<div class="card-header">' +
           '<div>' +
             '<span class="step-num">❑ PASO ' + (stepIdx + 1) + ' / ' + totalSteps + '</span> ' +
-            '<strong>' + escapeGuideXml(sliceTitle) + '</strong> — <span style="color:#0369a1;font-weight:700;">' + roleLabel + '</span>' +
+            phasePillHtml +
+            '<strong>' + escapeGuideXml(sliceTitle) + '</strong> — <span style="color:#0369a1;font-weight:700;">' + escapeGuideXml(roleLabel) + '</span>' +
           '</div>' +
           '<div style="font-family:monospace;font-size:10.5px;color:#334155;">' +
             rightMetaHtml +
@@ -10597,7 +11453,7 @@ function generateIllustratedAssemblyGuideHTML() {
       '<div class="priority-grid">' +
         '<div class="priority-item" style="border-left:3px solid #16a34a;">' +
           '<strong>1º GRABADO TEXTO (#008800 / C00)</strong>' +
-          '<span>Graba el código <code>' + (isPuzzle ? 'X1 / Y1' : '#N') + '</code> con el tablero intacto.</span>' +
+          '<span>Graba el código <code>' + (isPuzzle ? (state.puzzleAxes === 'xyz' ? 'X1 / Y1 / Z1' : 'A1 / B1') : '#N') + '</code> con el tablero intacto.</span>' +
         '</div>' +
         '<div class="priority-item" style="border-left:3px solid #f59e0b;">' +
           '<strong>' + (isPuzzle ? '2º RANURAS MEDIA MADERA' : '2º GUÍAS PEGADO (#ff8800 / #9900ff)') + '</strong>' +
@@ -10640,9 +11496,29 @@ function generateIllustratedAssemblyGuideHTML() {
     '<p style="font-size:10.5px;margin:4px 0 6px 0;"><strong>B) Secuencia recomendada de tableros:</strong> ' + priorityHtml + '</p>' +
     boardsHtml;
 
+  const puzzleSection2Heading = isPuzzle
+    ? (plan.puzzleOrderMode === 'sequential'
+        ? 'Secuencia Ilustrada de Ensamblaje sin Pegamento (Secuencial por Eje)'
+        : 'Secuencia Ilustrada de Ensamblaje sin Pegamento (Núcleo Autoestable → Relleno)')
+    : ('Secuencia Ilustrada de Montaje Paso a Paso (De Abajo a Arriba: #1 → #' + state.slices.length + ')');
+
+  const puzzlePhasesSummaryHtml = (isPuzzle && plan.puzzlePhasesSummary && plan.puzzlePhasesSummary.length > 0)
+    ? ('<div class="phases-summary-box">' +
+         '<div class="phases-summary-title">' +
+           (plan.puzzleOrderMode === 'sequential' ? '📐 Orden secuencial por eje' : '🏗️ Orden estructural por fases (Núcleo → Armazón → 3.er Eje / Cierre)') +
+         '</div>' +
+         '<div class="phases-summary-grid">' +
+           plan.puzzlePhasesSummary.map((ph) =>
+             '<div class="phase-summary-item"><strong>' + escapeGuideXml(ph.phaseTitle) + '</strong><span>' + escapeGuideXml(ph.codes.join(' → ')) + '</span></div>'
+           ).join('') +
+         '</div>' +
+       '</div>')
+    : '';
+
   if (firstPageSteps.length > 0) {
     firstPageHtml +=
-      '<h2>2. ' + (isPuzzle ? 'Secuencia Ilustrada de Ensamblaje sin Pegamento (Serie A ⊔ → Serie B ⊓)' : ('Secuencia Ilustrada de Montaje Paso a Paso (De Abajo a Arriba: #1 → #' + state.slices.length + ')')) + '</h2>' +
+      '<h2>2. ' + puzzleSection2Heading + '</h2>' +
+      puzzlePhasesSummaryHtml +
       '<div class="steps-grid">' + firstPageSteps.join('') + '</div>';
   }
   pagesContent.push(firstPageHtml);
@@ -10653,7 +11529,8 @@ function generateIllustratedAssemblyGuideHTML() {
     let pageChunkHtml = '';
     if (i === 0) {
       pageChunkHtml +=
-        '<h2>2. ' + (isPuzzle ? 'Secuencia Ilustrada de Ensamblaje sin Pegamento (Serie A ⊔ → Serie B ⊓)' : ('Secuencia Ilustrada de Montaje Paso a Paso (De Abajo a Arriba: #1 → #' + state.slices.length + ')')) + '</h2>';
+        '<h2>2. ' + puzzleSection2Heading + '</h2>' +
+        puzzlePhasesSummaryHtml;
     }
     pageChunkHtml += '<div class="steps-grid">' + chunk.join('') + '</div>';
     pagesContent.push(pageChunkHtml);
@@ -10756,6 +11633,13 @@ function generateIllustratedAssemblyGuideHTML() {
     '  .card { border: 1px solid #94a3b8; border-radius: 6px; padding: 6px 8px; background: #ffffff; page-break-inside: avoid; break-inside: avoid; }',
     '  .card-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px; border-bottom: 1px solid #e2e8f0; padding-bottom: 3px; margin-bottom: 4px; font-size: 11px; }',
     '  .step-num { background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; font-weight: 800; padding: 1px 6px; border-radius: 4px; font-size: 10px; margin-right: 4px; }',
+    '  .phase-pill { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 9px; font-weight: 800; margin-right: 3px; }',
+    '  .phases-summary-box { background: #f0fdf4; border: 1px solid #86efac; border-radius: 6px; padding: 5px 8px; margin-bottom: 6px; page-break-inside: avoid; break-inside: avoid; }',
+    '  .phases-summary-title { font-size: 10px; font-weight: 700; color: #065f46; margin-bottom: 4px; }',
+    '  .phases-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 4px; }',
+    '  .phase-summary-item { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; padding: 3px 5px; font-size: 8.8px; }',
+    '  .phase-summary-item strong { display: block; color: #0f172a; font-size: 9px; }',
+    '  .phase-summary-item span { font-family: monospace; color: #0369a1; }',
     '  .step-instruction { background: #f8fafc; border: 1px solid #cbd5e1; border-left: 3.5px solid #0284c7; border-radius: 5px; padding: 5px 8px; margin-bottom: 5px; font-size: 10.5px; color: #0f172a; line-height: 1.35; }',
     '  .step-instruction code { background: #e2e8f0; padding: 0 4px; border-radius: 3px; font-family: monospace; font-size: 9.5px; }',
     '  .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 700; }',
@@ -10883,7 +11767,10 @@ function generateFullAssemblyGuideText() {
       ? ('Sistema constructivo: PUZZLE 3D ENCAJABLE SIN PEGAMENTO (Ejes ' + state.puzzleAxes.toUpperCase() + ' · Espesor material: ' + state.puzzleMaterialThicknessMM.toFixed(2) + ' mm · Holgura ranura: ' + state.puzzleSlotClearanceMM.toFixed(2) + ' mm)')
       : ('Eje perpendicular de laminado: Eje ' + axisName + ' (Montaje de menor a mayor cota ' + axisName + ')'),
     isPuzzle
-      ? ('Total costillas e intersecciones: ' + plan.selectedSlices.length + ' costillas (' + state.puzzleTotalSlotsCount + ' ranuras de encaje a media madera)')
+      ? ('Estrategia de montaje: ' + (plan.puzzleOrderMode === 'sequential' ? 'Secuencial por eje (Serie A -> B -> C)' : 'Estructural progresiva (Núcleo autoestable -> Armazón -> 3.er Eje Z -> Flotantes/Cierre)'))
+      : null,
+    isPuzzle
+      ? ('Total costillas e intersecciones: ' + plan.selectedSlices.length + ' piezas (' + state.puzzleTotalSlotsCount + ' ranuras de encaje a media madera)')
       : ('Grosor por lámina: ' + state.thickness.toFixed(2) + ' mm | Total láminas: ' + plan.selectedSlices.length),
     splitTxtLine,
     'Varillas guía de alineación: ' + ((!isPuzzle && state.rodCount > 0) ? (state.rodCount + ' varilla(s) de Ø' + state.rodDiameter + ' mm') : (isPuzzle ? 'No necesarias (auto-alineación por ranuras a media madera)' : 'Sin varillas (alineación por guías grabadas)')),
@@ -10898,7 +11785,7 @@ function generateFullAssemblyGuideText() {
     '1. ORDEN DE CORTE EN LÁSER / CNC (DENTRO DE CADA TABLERO)',
     '------------------------------------------------------------------------',
     'Configura tu software láser (LightBurn / RDWorks / Inkscape) en este orden de capas:',
-    '  1º VERDE   (#008800) - GRABADO DE TEXTO: Graba el código de pieza (' + (isPuzzle ? 'X1, Y1...' : '#N') + ').',
+    '  1º VERDE   (#008800) - GRABADO DE TEXTO: Graba el código de pieza (' + (isPuzzle ? (state.puzzleAxes === 'xyz' ? 'X1, Y1, Z1...' : 'A1, B1...') : '#N') + ').',
     '  2º NARANJA (#ff8800) - GUÍA LÁMINA SUPERIOR (#N+1): Marcado continuo rápido superficial.',
     '  3º VIOLETA (#9900ff) - GUÍA LÁMINA INFERIOR (#N-1): Marcado continuo rápido superficial.',
     '  4º AZUL    (#0055ff) - CORTE INTERIOR: Corta primero huecos internos y agujeros.',
@@ -10922,24 +11809,43 @@ function generateFullAssemblyGuideText() {
   lines.push('');
   lines.push('------------------------------------------------------------------------');
   lines.push(isPuzzle
-    ? '2. SECUENCIA DE ENSAMBLAJE SIN PEGAMENTO (SERIE A ⊔ BASE -> SERIE B ⊓ CRUCE)'
+    ? (plan.puzzleOrderMode === 'sequential'
+        ? '2. SECUENCIA DE ENSAMBLAJE SIN PEGAMENTO (SECUENCIAL POR EJE)'
+        : '2. SECUENCIA DE ENSAMBLAJE SIN PEGAMENTO (NÚCLEO AUTOESTABLE -> RELLENO)')
     : ('2. SECUENCIA DE MONTAJE PASO A PASO (DE ABAJO A ARRIBA: #1 -> #' + state.slices.length + ')'));
   lines.push('------------------------------------------------------------------------');
 
+  if (isPuzzle && plan.puzzlePhasesSummary && plan.puzzlePhasesSummary.length > 0) {
+    lines.push('RESUMEN DE FASES:');
+    plan.puzzlePhasesSummary.forEach((ph) => {
+      lines.push('  * ' + ph.phaseTitle + ': ' + ph.codes.join(' -> '));
+    });
+  }
+
+  let lastTxtPhaseNum = null;
   plan.selectedSlices.forEach((slice, stepIdx) => {
     const sIdx = slice.index;
     const sNum = sIdx + 1;
     const pls = plan.slicePlacementsMap.get(sIdx) || [];
     const accumH = (stepIdx + 1) * state.thickness;
     const sliceAxisName = (slice.sliceAxis || state.axis).toUpperCase();
+    const stepMeta = (isPuzzle && plan.stepMetaBySliceIndex) ? plan.stepMetaBySliceIndex.get(sIdx) : null;
 
-    const plainInstruction = buildStepInstructionHTML(slice, stepIdx, plan.selectedSlices, pls)
+    if (isPuzzle && stepMeta && stepMeta.phaseNumber !== lastTxtPhaseNum) {
+      lastTxtPhaseNum = stepMeta.phaseNumber;
+      lines.push('');
+      lines.push('--- ' + stepMeta.phaseTitle.toUpperCase() + ' (' + stepMeta.phaseSubtitle + ') ---');
+    }
+
+    const plainInstruction = buildStepInstructionHTML(slice, stepIdx, plan.selectedSlices, pls, stepMeta)
       .replace(/<[^>]+>/g, '');
 
     if (isPuzzle) {
-      const seriesRole = slice.puzzleSeries === 'A' ? '[SERIE A ⊔ BASE]' : '[SERIE B ⊓ CRUCE]';
+      const roleInfo = getPuzzleRoleMetaBadgeInfo(slice, stepMeta);
+      const activeSlotsTxtCount = stepMeta ? stepMeta.activeSlots.length : (slice.puzzleSlots ? slice.puzzleSlots.filter((sl) => sl && !sl.skippedForAntiShear).length : 0);
+      const pieceNoun = slice.puzzleSeries === 'C' ? 'PLANTA ' : 'COSTILLA ';
       lines.push('');
-      lines.push('PASO ' + (stepIdx + 1) + ' — COSTILLA ' + (slice.puzzleCode || ('#' + sNum)) + ' ' + seriesRole + ' (Eje ' + sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm | Ranuras: ' + (slice.puzzleSlots ? slice.puzzleSlots.length : 0) + ')');
+      lines.push('PASO ' + (stepIdx + 1) + ' — ' + pieceNoun + (slice.puzzleCode || ('#' + sNum)) + ' ' + roleInfo.txtTag + ' (Eje ' + sliceAxisName + ' = ' + slice.coord.toFixed(2) + ' mm | Ranuras: ' + activeSlotsTxtCount + ')');
       lines.push('  ' + plainInstruction);
       pls.forEach((p) => {
         const rotNote = p.rotated ? ' | Cortada rotada 90° en tablero -> Enderezar a 0°' : ' | Orientación 0° directa';
@@ -10977,7 +11883,7 @@ function generateFullAssemblyGuideText() {
   lines.push('  - Hugging Face: https://huggingface.co/nmarafo (@nmarafo)');
   lines.push('  - Instagram:    https://instagram.com/nmar_afo (@nmar_afo)');
 
-  return lines.join('\n');
+  return lines.filter((l) => l !== null).join('\n');
 }
 
 function downloadAssemblyGuideTxt() {
@@ -11010,6 +11916,7 @@ if (typeof window !== 'undefined') {
   window.openAssemblyGuideModal = openAssemblyGuideModal;
   window.closeAssemblyGuideModal = closeAssemblyGuideModal;
   window.switchAssemblyGuideTab = switchAssemblyGuideTab;
+  window.setPuzzleGuideOrderMode = setPuzzleGuideOrderMode;
   window.toggleGuideIllustrations = toggleGuideIllustrations;
   window.toggleSliceAssembledCheck = toggleSliceAssembledCheck;
   window.resetAssemblyChecklist = resetAssemblyChecklist;
@@ -14993,66 +15900,157 @@ async function executeZipExport() {
 // =========================================================================
 // IMPORTAR / EXPORTAR PROYECTO (.LASCA / .JSON) E INTEGRACIÓN OKF
 // =========================================================================
-// Compacta baseVertices para archivos .lasca cuando la malla original supera maxTriangles (ej. STLs de >1M triángulos)
-function compactBaseVerticesForLasca(baseVertices, maxTriangles = 36000) {
-  if (!baseVertices || !baseVertices.length) return [];
+function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunk = 32768;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decimateBaseVertices3DClustering(baseVertices, maxTriangles) {
   const totalTris = Math.floor(baseVertices.length / 9);
-  if (totalTris <= maxTriangles) {
-    const out = new Array(baseVertices.length);
-    for (let i = 0; i < baseVertices.length; i++) {
-      out[i] = Math.round(baseVertices[i] * 10000) / 10000;
+  if (totalTris <= maxTriangles) return baseVertices;
+
+  const targetVerts = Math.max(2000, Math.floor(maxTriangles * 0.52));
+  const gridN = Math.max(32, Math.min(220, Math.round(Math.cbrt(targetVerts * 6))));
+  const invStep = gridN - 1;
+  const clusterMap = new Map();
+  const sumX = [];
+  const sumY = [];
+  const sumZ = [];
+  const counts = [];
+  const vertCluster = new Int32Array(Math.floor(baseVertices.length / 3));
+
+  for (let vi = 0, p = 0; p < baseVertices.length; vi++, p += 3) {
+    const x = baseVertices[p];
+    const y = baseVertices[p + 1];
+    const z = baseVertices[p + 2];
+    const cx = Math.max(0, Math.min(gridN - 1, Math.round((x + 0.5) * invStep)));
+    const cy = Math.max(0, Math.min(gridN - 1, Math.round((y + 0.5) * invStep)));
+    const cz = Math.max(0, Math.min(gridN - 1, Math.round((z + 0.5) * invStep)));
+    const key = cx * 65536 + cy * 256 + cz;
+    let cid = clusterMap.get(key);
+    if (cid === undefined) {
+      cid = sumX.length;
+      clusterMap.set(key, cid);
+      sumX.push(0);
+      sumY.push(0);
+      sumZ.push(0);
+      counts.push(0);
     }
-    return out;
-  }
-
-  // Reconstrucción 2.5D sólida estanca en rejilla 96 x 128 desde la envolvente superior z_max(x, y) hasta z_min (-0.5)
-  const nx = 96;
-  const ny = 128;
-  const zGrid = new Float32Array(nx * ny).fill(-0.5);
-  const dx = 1.0 / (nx - 1);
-  const dy = 1.0 / (ny - 1);
-
-  for (let i = 0; i < baseVertices.length; i += 3) {
-    const x = baseVertices[i];
-    const y = baseVertices[i + 1];
-    const z = baseVertices[i + 2];
-    const ix = Math.max(0, Math.min(nx - 1, Math.round((x + 0.5) / dx)));
-    const iy = Math.max(0, Math.min(ny - 1, Math.round((y + 0.5) / dy)));
-    const idx = iy * nx + ix;
-    if (z > zGrid[idx]) zGrid[idx] = z;
-  }
-
-  const padW = nx + 2;
-  const padH = ny + 2;
-  const zPad = new Float32Array(padW * padH).fill(-0.5);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      zPad[(j + 1) * padW + (i + 1)] = zGrid[j * nx + i];
-    }
+    sumX[cid] += x;
+    sumY[cid] += y;
+    sumZ[cid] += z;
+    counts[cid] += 1;
+    vertCluster[vi] = cid;
   }
 
   const out = [];
-  const r4 = (v) => Math.round(v * 10000) / 10000;
-  const baseZ = -0.5;
+  for (let t = 0; t < totalTris; t++) {
+    const c0 = vertCluster[t * 3];
+    const c1 = vertCluster[t * 3 + 1];
+    const c2 = vertCluster[t * 3 + 2];
+    if (c0 === c1 || c1 === c2 || c0 === c2) continue;
+    out.push(
+      sumX[c0] / counts[c0], sumY[c0] / counts[c0], sumZ[c0] / counts[c0],
+      sumX[c1] / counts[c1], sumY[c1] / counts[c1], sumZ[c1] / counts[c1],
+      sumX[c2] / counts[c2], sumY[c2] / counts[c2], sumZ[c2] / counts[c2]
+    );
+  }
+  return new Float32Array(out);
+}
 
-  for (let j = 0; j < padH - 1; j++) {
-    const y0 = r4(-0.5 + (j - 1) * dy);
-    const y1 = r4(-0.5 + j * dy);
-    for (let i = 0; i < padW - 1; i++) {
-      const z00 = r4(zPad[j * padW + i]);
-      const z10 = r4(zPad[j * padW + (i + 1)]);
-      const z01 = r4(zPad[(j + 1) * padW + i]);
-      const z11 = r4(zPad[(j + 1) * padW + (i + 1)]);
-      if (Math.max(z00, z10, z01, z11) <= baseZ + 0.005) continue;
-      const x0 = r4(-0.5 + (i - 1) * dx);
-      const x1 = r4(-0.5 + i * dx);
-      out.push(
-        x0, y0, z00, x1, y0, z10, x1, y1, z11,
-        x0, y0, z00, x1, y1, z11, x0, y1, z01,
-        x0, y0, baseZ, x1, y1, baseZ, x1, y0, baseZ,
-        x0, y0, baseZ, x0, y1, baseZ, x1, y1, baseZ
-      );
+function encodeBaseMeshBinaryForLasca(baseVertices, maxTriangles = 450000) {
+  if (!baseVertices || baseVertices.length < 9) return null;
+  let src = baseVertices;
+  if (Math.floor(src.length / 9) > maxTriangles) {
+    src = decimateBaseVertices3DClustering(src, maxTriangles);
+  }
+
+  const totalVerts = Math.floor(src.length / 3);
+  const totalTris = Math.floor(src.length / 9);
+  const vertMap = new Map();
+  const uniqueQ = [];
+  const rawIndices = [];
+
+  for (let t = 0; t < totalTris; t++) {
+    const triIdx = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      const base = (t * 3 + k) * 3;
+      if (base + 2 >= totalVerts * 3) break;
+      const qx = Math.max(0, Math.min(65535, Math.round((src[base] + 0.5) * 65535)));
+      const qy = Math.max(0, Math.min(65535, Math.round((src[base + 1] + 0.5) * 65535)));
+      const qz = Math.max(0, Math.min(65535, Math.round((src[base + 2] + 0.5) * 65535)));
+      const key = qx * 4294967296 + qy * 65536 + qz;
+      let vid = vertMap.get(key);
+      if (vid === undefined) {
+        vid = uniqueQ.length / 3;
+        vertMap.set(key, vid);
+        uniqueQ.push(qx, qy, qz);
+      }
+      triIdx[k] = vid;
     }
+    if (triIdx[0] === triIdx[1] || triIdx[1] === triIdx[2] || triIdx[0] === triIdx[2]) continue;
+    rawIndices.push(triIdx[0], triIdx[1], triIdx[2]);
+  }
+
+  const vertexCount = uniqueQ.length / 3;
+  const triangleCount = rawIndices.length / 3;
+  const posArr = new Uint16Array(uniqueQ);
+  const useU32 = vertexCount > 65535;
+  const idxArr = useU32 ? new Uint32Array(rawIndices) : new Uint16Array(rawIndices);
+
+  return {
+    format: useU32 ? 'indexed_u16_pos_u32_idx' : 'indexed_u16_pos_u16_idx',
+    indexType: useU32 ? 'u32' : 'u16',
+    vertexCount,
+    triangleCount,
+    posB64: uint8ToBase64(new Uint8Array(posArr.buffer)),
+    idxB64: uint8ToBase64(new Uint8Array(idxArr.buffer))
+  };
+}
+
+function decodeBaseMeshBinaryFromLasca(bin) {
+  if (!bin || !bin.posB64 || !bin.idxB64) return null;
+  const posBytes = base64ToUint8(bin.posB64);
+  const idxBytes = base64ToUint8(bin.idxB64);
+  const posU16 = new Uint16Array(posBytes.buffer, posBytes.byteOffset, Math.floor(posBytes.byteLength / 2));
+  const useU16Idx = bin.indexType === 'u16' || (bin.format && bin.format.indexOf('u16_idx') !== -1);
+  const idxArr = useU16Idx
+    ? new Uint16Array(idxBytes.buffer, idxBytes.byteOffset, Math.floor(idxBytes.byteLength / 2))
+    : new Uint32Array(idxBytes.buffer, idxBytes.byteOffset, Math.floor(idxBytes.byteLength / 4));
+
+  const out = new Float32Array(idxArr.length * 3);
+  const inv = 1.0 / 65535.0;
+  for (let i = 0; i < idxArr.length; i++) {
+    const vBase = idxArr[i] * 3;
+    const oBase = i * 3;
+    out[oBase] = posU16[vBase] * inv - 0.5;
+    out[oBase + 1] = posU16[vBase + 1] * inv - 0.5;
+    out[oBase + 2] = posU16[vBase + 2] * inv - 0.5;
+  }
+  return out;
+}
+
+// Compacta baseVertices en JSON directo para mallas pequeñas (<= maxTriangles)
+function compactBaseVerticesForLasca(baseVertices, maxTriangles = 36000) {
+  if (!baseVertices || !baseVertices.length) return [];
+  const totalTris = Math.floor(baseVertices.length / 9);
+  if (totalTris > maxTriangles) return [];
+  const out = new Array(baseVertices.length);
+  for (let i = 0; i < baseVertices.length; i++) {
+    out[i] = Math.round(baseVertices[i] * 10000) / 10000;
   }
   return out;
 }
@@ -15087,6 +16085,8 @@ function serializeSliceImageEngravingsForLasca(engravingsMap) {
 }
 
 function exportProjectFile() {
+  const totalTris = state.baseVertices ? Math.floor(state.baseVertices.length / 9) : 0;
+  const useBinaryMesh = totalTris > 36000;
   const payload = {
     okfVersion: '1.3.0',
     version: '3.0.15',
@@ -15121,6 +16121,12 @@ function exportProjectFile() {
     puzzleHideSeriesB: state.puzzleHideSeriesB,
     puzzleHideSeriesC: Boolean(state.puzzleHideSeriesC),
     puzzleHiddenRibs: state.puzzleHiddenRibs,
+    puzzleEngraveEndRibs: Boolean(state.puzzleEngraveEndRibs),
+    puzzleEngraveEndRibsAxes: state.puzzleEngraveEndRibsAxes || 'both',
+    puzzleEngraveEndRibsPreset: state.puzzleEngraveEndRibsPreset || 'drawing',
+    puzzleEngraveEndRibsScalePct: state.puzzleEngraveEndRibsScalePct || 75,
+    puzzleEngraveEndRibsMirrorLast: state.puzzleEngraveEndRibsMirrorLast !== false,
+    puzzleGuideOrderMode: state.puzzleGuideOrderMode || 'structural',
     sliceImageEngravings: serializeSliceImageEngravingsForLasca(state.sliceImageEngravings),
     splitModelEnabled: state.splitModelEnabled,
     splitMode: state.splitMode,
@@ -15131,6 +16137,10 @@ function exportProjectFile() {
     splitJointType: state.splitJointType,
     splitJointDepthMM: state.splitJointDepthMM,
     splitStaggerLayers: state.splitStaggerLayers,
+    splitExplodeFactor: state.splitExplodeFactor || 0,
+    showGhost: Boolean(state.showGhost),
+    isolateCurrent: Boolean(state.isolateCurrent),
+    explodeFactor: state.explodeFactor || 0,
     axis: state.axis,
     mode: state.mode,
     sliceCount: state.sliceCount,
@@ -15188,7 +16198,8 @@ function exportProjectFile() {
     tabShowMarkers: state.tabShowMarkers,
     dimsMM: state.dimsMM,
     selectedIndices: state.slices.filter((s) => s.selected).map((s) => s.index),
-    baseVertices: compactBaseVerticesForLasca(state.baseVertices)
+    baseVertices: useBinaryMesh ? [] : compactBaseVerticesForLasca(state.baseVertices, 36000),
+    baseMeshBinary: useBinaryMesh ? encodeBaseMeshBinaryForLasca(state.baseVertices, 450000) : null
   };
   const blob = new Blob([JSON.stringify(payload)], { type: 'application/json;charset=utf-8' });
   triggerBrowserDownload(blob, state.modelName + '.lasca');
@@ -15197,9 +16208,20 @@ function exportProjectFile() {
 function applyOkfProjectConfig(data) {
   if (!data || typeof data !== 'object') return false;
 
-  // Permitir recetas OKF ligeras basadas en presetModel ('torus' | 'vase' | 'gear' | 'crystal')
-  // o recetas que incluyen la malla completa en baseVertices
-  if (Array.isArray(data.baseVertices) && data.baseVertices.length >= 9 && data.dimsMM) {
+  // Permitir mallas binarias indexadas sin pérdida, arrays baseVertices o recetas ligeras por presetModel
+  if (data.baseMeshBinary && data.baseMeshBinary.posB64 && data.baseMeshBinary.idxB64) {
+    const decoded = decodeBaseMeshBinaryFromLasca(data.baseMeshBinary);
+    if (decoded && decoded.length >= 9) {
+      state.baseVertices = decoded;
+    }
+    if (data.dimsMM && typeof data.dimsMM === 'object') {
+      state.dimsMM = {
+        x: Number(data.dimsMM.x) || 100,
+        y: Number(data.dimsMM.y) || 100,
+        z: Number(data.dimsMM.z) || 100
+      };
+    }
+  } else if (Array.isArray(data.baseVertices) && data.baseVertices.length >= 9 && data.dimsMM) {
     state.baseVertices = new Float32Array(data.baseVertices);
     state.dimsMM = {
       x: Number(data.dimsMM.x) || 100,
@@ -15314,6 +16336,9 @@ function applyOkfProjectConfig(data) {
   }
   if (typeof data.puzzleEngraveEndRibsMirrorLast === 'boolean') {
     state.puzzleEngraveEndRibsMirrorLast = data.puzzleEngraveEndRibsMirrorLast;
+  }
+  if (data.puzzleGuideOrderMode === 'structural' || data.puzzleGuideOrderMode === 'sequential') {
+    state.puzzleGuideOrderMode = data.puzzleGuideOrderMode;
   }
   if (data.sliceImageEngravings && typeof data.sliceImageEngravings === 'object') {
     if (!state.sliceImageEngravings) state.sliceImageEngravings = {};
@@ -15456,15 +16481,71 @@ function applyOkfProjectConfig(data) {
   if (typeof syncCarrierInputsUI === 'function') syncCarrierInputsUI();
   if (typeof syncCarrierUIState === 'function') syncCarrierUIState();
 
+  if (typeof data.showGhost === 'boolean') {
+    state.showGhost = data.showGhost;
+    const gEl = document.getElementById('showGhostCheck');
+    if (gEl) gEl.checked = data.showGhost;
+  }
+  if (typeof data.isolateCurrent === 'boolean') {
+    state.isolateCurrent = data.isolateCurrent;
+    const iEl = document.getElementById('isolateSliceCheck');
+    if (iEl) iEl.checked = data.isolateCurrent;
+  }
+  if (typeof data.explodeFactor === 'number') {
+    state.explodeFactor = data.explodeFactor;
+    const exEl = document.getElementById('explodeSlider');
+    if (exEl) exEl.value = data.explodeFactor;
+    const exLbl = document.getElementById('explodeValLabel');
+    if (exLbl) exLbl.textContent = data.explodeFactor + '%';
+  }
+  if (typeof data.splitExplodeFactor === 'number') {
+    state.splitExplodeFactor = data.splitExplodeFactor;
+    const sExEl = document.getElementById('splitExplodeSlider');
+    if (sExEl) sExEl.value = data.splitExplodeFactor;
+    const sExLbl = document.getElementById('splitExplodeValLabel');
+    if (sExLbl) sExLbl.textContent = data.splitExplodeFactor + '%';
+  }
+
   const rodCountEl = document.getElementById('rodCountSelect');
   if (rodCountEl) rodCountEl.value = String(state.rodCount);
   const rodDiamEl = document.getElementById('rodDiameterInput');
   if (rodDiamEl) rodDiamEl.value = state.rodDiameter;
+  if (typeof syncBoardInputsUI === 'function') syncBoardInputsUI();
+  if (typeof syncSplitModelUI === 'function') syncSplitModelUI();
+  if (typeof syncConstructionModeUI === 'function') syncConstructionModeUI();
+  if (typeof updateFilteredIslandsUI === 'function') updateFilteredIslandsUI();
   if (typeof setDisplayUnit === 'function') setDisplayUnit(data.unit || state.unit || 'mm');
   if (typeof syncDimensionInputsUI === 'function' && state.dimsMM) syncDimensionInputsUI();
+
+  // Sincronizar botones DOM de axis/mode sin disparar reconstrucciones redundantes
+  ['x', 'y', 'z'].forEach((k) => {
+    const btn = document.getElementById('axisBtn_' + k);
+    if (!btn) return;
+    if (k === state.axis) {
+      btn.className = 'py-1.5 rounded-lg border border-sky-500 bg-sky-500/20 text-xs font-bold text-sky-300 transition';
+    } else {
+      const col = k === 'x' ? 'text-rose-400' : (k === 'y' ? 'text-emerald-400' : 'text-sky-400');
+      btn.className = 'py-1.5 rounded-lg border border-slate-700 bg-slate-900 text-xs font-bold ' + col + ' hover:bg-slate-800 transition';
+    }
+  });
+  const countBox = document.getElementById('countControlBox');
+  const thickBox = document.getElementById('thicknessControlBox');
+  if (countBox) countBox.classList.toggle('hidden', state.mode !== 'count');
+  if (thickBox) thickBox.classList.toggle('hidden', state.mode !== 'thickness');
+  const mCountBtn = document.getElementById('modeBtn_count');
+  const mThickBtn = document.getElementById('modeBtn_thickness');
+  if (mCountBtn) {
+    mCountBtn.className = state.mode === 'count'
+      ? 'py-1 rounded-md border border-sky-500 bg-sky-500/20 text-[11px] font-semibold text-sky-300'
+      : 'py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-400';
+  }
+  if (mThickBtn) {
+    mThickBtn.className = state.mode === 'thickness'
+      ? 'py-1 rounded-md border border-sky-500 bg-sky-500/20 text-[11px] font-semibold text-sky-300'
+      : 'py-1 rounded-md border border-slate-700 bg-slate-900 text-[11px] font-semibold text-slate-400';
+  }
+
   if (state.baseVertices && state.baseVertices.length >= 9) {
-    if (typeof setSliceAxis === 'function') setSliceAxis(state.axis);
-    if (typeof setSliceMode === 'function') setSliceMode(state.mode);
     if (typeof rebuildGhostAndSlices === 'function') rebuildGhostAndSlices();
   } else if (state.slices && state.slices.length > 0 && typeof applyIslandFilterToExistingSlices === 'function') {
     applyIslandFilterToExistingSlices();
@@ -30821,6 +31902,14 @@ if (typeof window !== 'undefined') {
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-2 text-[11px]">
+          <div id="puzzleGuideOrderControl" class="hidden items-center gap-1 bg-slate-950/80 border border-slate-700/80 rounded-full p-0.5">
+            <button type="button" onclick="setPuzzleGuideOrderMode('structural')" id="btnGuideOrder_structural" class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold transition" title="Arma primero el núcleo autoestable (cruz central), completa el armazón portante del centro hacia fuera, añade las plantas Z y deja las costillas flotantes para el final">
+              🏗️ Núcleo primero
+            </button>
+            <button type="button" onclick="setPuzzleGuideOrderMode('sequential')" id="btnGuideOrder_sequential" class="px-2 py-0.5 rounded-full text-slate-400 hover:text-white font-medium transition" title="Recorre las costillas secuencialmente eje a eje (Serie A → Serie B → Serie C)">
+              📐 Eje a eje
+            </button>
+          </div>
           <button onclick="toggleGuideIllustrations()" id="btnToggleGuideIllustrations" class="px-2.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold transition">
             📐 Planos Vectoriales: ON
           </button>
